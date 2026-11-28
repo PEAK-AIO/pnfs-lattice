@@ -1847,6 +1847,37 @@ enum mds_status mds_cat_prealloc_pool_scan(struct mds_catalogue *cat,
                                              n_out);
 }
 
+enum mds_status mds_cat_prealloc_pool_reclaim(struct mds_catalogue *cat,
+        uint64_t fileid, uint32_t ds_id, const uint8_t *nfs_fh,
+        uint32_t fh_len, uint32_t sweep_hint)
+{
+    if (cat == NULL || cat->auth_ops == NULL || fh_len > MDS_NFS_FH_MAX ||
+        (fh_len > 0 && nfs_fh == NULL)) {
+        return MDS_ERR_INVAL;
+    }
+    if (cat->auth_ops->prealloc_pool_reclaim == NULL) {
+        return MDS_ERR_NOSUPPORT;
+    }
+    return cat->auth_ops->prealloc_pool_reclaim(cat, fileid, ds_id, nfs_fh,
+                                                fh_len, sweep_hint);
+}
+
+enum mds_status mds_cat_ns_fileids_exist(struct mds_catalogue *cat,
+        const uint64_t *fileids, uint32_t count, uint8_t *exists_out)
+{
+    if (cat == NULL || cat->auth_ops == NULL ||
+        (count > 0 && (fileids == NULL || exists_out == NULL))) {
+        return MDS_ERR_INVAL;
+    }
+    if (count == 0) {
+        return MDS_OK;
+    }
+    if (cat->auth_ops->ns_fileids_exist == NULL) {
+        return MDS_ERR_NOSUPPORT;
+    }
+    return cat->auth_ops->ns_fileids_exist(cat, fileids, count, exists_out);
+}
+
 /* -----------------------------------------------------------------------
  * Authority ops dispatch -- Shard routing
  * ----------------------------------------------------------------------- */

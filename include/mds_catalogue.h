@@ -1044,6 +1044,43 @@ enum mds_status mds_cat_prealloc_pool_scan(struct mds_catalogue *cat,
 		uint32_t owner_mds_id,
 		struct mds_prealloc_pool_row **rows_out, uint32_t *n_out);
 
+/**
+ * Reclaim a pre-created slot that was never handed out.
+ *
+ * In one atomic catalogue transaction, inserts the GC record that will
+ * unlink the slot's DS file and deletes the slot's pool row.  The row
+ * must still exist: if it does not (the slot was consumed by a CREATE or
+ * already reclaimed), nothing is written.  Safe to repeat.
+ *
+ * @param cat         Catalogue handle.
+ * @param fileid      Slot fileid (pool row primary key).
+ * @param ds_id       DS holding the slot's DS file.
+ * @param nfs_fh      DS file handle recorded in the GC row (may be NULL
+ *                    when @a fh_len is 0).
+ * @param fh_len      Length of @a nfs_fh (0..MDS_NFS_FH_MAX).
+ * @param sweep_hint  GC sweep hint (MDS_GC_SWEEP_GEOM(1, 1) for a slot).
+ * @return MDS_OK when both changes committed; MDS_ERR_NOTFOUND when the
+ *         row did not exist (nothing written); MDS_ERR_NOSUPPORT when the
+ *         backend has no pool table; another error otherwise.
+ */
+enum mds_status mds_cat_prealloc_pool_reclaim(struct mds_catalogue *cat,
+		uint64_t fileid, uint32_t ds_id, const uint8_t *nfs_fh,
+		uint32_t fh_len, uint32_t sweep_hint);
+
+/**
+ * Report which fileids are live inodes, in as few backend round trips as
+ * the backend allows.
+ *
+ * @param cat         Catalogue handle.
+ * @param fileids     Fileids to check (may be NULL when @a count is 0).
+ * @param count       Number of fileids.
+ * @param exists_out  Receives 1 (inode exists) or 0 per fileid.
+ * @return MDS_OK; MDS_ERR_NOSUPPORT when the backend cannot answer;
+ *         another error otherwise (@a exists_out is then undefined).
+ */
+enum mds_status mds_cat_ns_fileids_exist(struct mds_catalogue *cat,
+		const uint64_t *fileids, uint32_t count, uint8_t *exists_out);
+
 
 /* -----------------------------------------------------------------------
  * Catalogue data -- Shard routing

@@ -185,11 +185,14 @@ jobs:
             libprotobuf-dev libgrpc-dev
 
       - name: Configure and build
+        # ENABLE_DS_PREALLOC=ON: the unit tests exercise the real
+        # pre-creation pool (the build gate already compiles the stub).
         run: |
           cmake -S . -B build \
             -DCMAKE_C_COMPILER=gcc \
             -DCMAKE_BUILD_TYPE=Debug \
             -DENABLE_TESTS=ON \
+            -DENABLE_DS_PREALLOC=ON \
             -DENABLE_EBPF=OFF
           cmake --build build -j$(nproc)
 
@@ -226,6 +229,7 @@ jobs:
             -DCMAKE_C_COMPILER=gcc \
             -DCMAKE_BUILD_TYPE=Debug \
             -DENABLE_TESTS=ON \
+            -DENABLE_DS_PREALLOC=ON \
             -DENABLE_EBPF=OFF
           cmake --build build -j$(nproc)
 

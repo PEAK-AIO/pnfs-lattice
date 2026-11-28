@@ -1009,6 +1009,25 @@ static void test_readdir_pagination(void)
  * forward progress across multiple pages.
  * ----------------------------------------------------------------------- */
 
+/* Index of @fid in the ascending array @fids, or @count when absent. */
+static uint32_t fileid_index(const uint64_t *fids, uint32_t count,
+			     uint64_t fid)
+{
+	uint32_t lo = 0;
+	uint32_t hi = count;
+
+	while (lo < hi) {
+		uint32_t mid = lo + ((hi - lo) / 2U);
+
+		if (fids[mid] < fid) {
+			lo = mid + 1U;
+		} else {
+			hi = mid;
+		}
+	}
+	return (lo < count && fids[lo] == fid) ? lo : count;
+}
+
 static void test_readdir_cursor_multipage(void)
 {
 	struct mds_catalogue *db;
@@ -1019,7 +1038,7 @@ static void test_readdir_cursor_multipage(void)
 	uint32_t n;
 	char *path;
 	const uint32_t total = 600;
-	uint64_t base_fid = 0;
+	uint64_t *fids;
 	uint64_t cookie = 0;
 	uint64_t prev_fid = 0;
 	uint32_t walked = 0;
@@ -1029,9 +1048,13 @@ static void test_readdir_cursor_multipage(void)
 	uint32_t i;
 
 	db = open_test_db(&path);
+	fids = calloc(total, sizeof(*fids));
+	VERIFY(fids != NULL);
 
-	/* Bulk-create `total` files directly via the catalogue; fileids
-	 * are assigned in creation order. */
+	/* Bulk-create `total` files directly via the catalogue.  Their
+	 * fileids rise in creation order but need not be contiguous: the
+	 * prealloc refill workers draw fileids from the same catalogue in
+	 * the background. */
 	for (i = 0; i < total; i++) {
 		struct mds_inode child;
 		char name[32];
@@ -1039,7 +1062,7 @@ static void test_readdir_cursor_multipage(void)
 		snprintf(name, sizeof(name), "f%04u", i);
 		VERIFY(test_create_file(db, MDS_FILEID_ROOT, name, 0644,
 					&child) == MDS_OK);
-		if (i == 0) { base_fid = child.fileid; }
+		fids[i] = child.fileid;
 	}
 
 	seen = calloc(total, 1);
@@ -1060,7 +1083,7 @@ static void test_readdir_cursor_multipage(void)
 
 		for (i = 0; i < res[2].res.readdir.count; i++) {
 			uint64_t fid = res[2].res.readdir.entries[i].fileid;
-			uint64_t idx = fid - base_fid;
+			uint32_t idx = fileid_index(fids, total, fid);
 
 			/* Strictly ascending fileid order across the walk. */
 			ASSERT_TRUE(fid > prev_fid);
@@ -1090,6 +1113,7 @@ static void test_readdir_cursor_multipage(void)
 	}
 
 	free(seen);
+	free(fids);
 	release_results(res, 3);
 	close_test_db(db, path);
 }

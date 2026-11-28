@@ -101,6 +101,7 @@
 #define MEMDB_MAX_DRC_SLOTS       4096U
 #define MEMDB_MAX_NODES           ((uint32_t)MDS_MAX_NODES)
 #define MEMDB_MAX_PARTITIONS       256U
+#define MEMDB_MAX_POOL            1024U
 
 /* Rows materialised per callback batch by the enumerating slots. */
 #define MEMDB_SCAN_PAGE             64U
@@ -207,6 +208,12 @@ struct memdb_quota_usage {
 struct memdb_gc {
     bool                used;
     struct mds_gc_entry entry;
+};
+
+/* Pre-creation pool row (fileid is the key, as in the RonDB table). */
+struct memdb_pool {
+    bool                         used;
+    struct mds_prealloc_pool_row row;
 };
 
 struct memdb_remove_pending {
@@ -350,6 +357,7 @@ struct memdb {
     struct memdb_quota_usage *quota_usage;
     struct memdb_gc         *gc;
     uint64_t                 next_gc_seq;
+    struct memdb_pool       *pool;
     struct memdb_remove_pending *remove_pending;
     uint64_t                 next_remove_seq;
     struct memdb_shard_fid  *shard_fids;
@@ -2880,6 +2888,170 @@ static enum mds_status mem_gc_count(struct mds_catalogue *cat, uint32_t *count)
 }
 
 /* -----------------------------------------------------------------------
+ * Authority ops -- DS pre-creation pool
+ *
+ * Same contract as the RonDB mds_prealloc_pool table: fileid is the key,
+ * rows are scoped by owner_mds_id (0 = unassigned, returned to every
+ * owner), and reclaim inserts the GC row and deletes the pool row under
+ * one lock, so it is atomic.
+ * ----------------------------------------------------------------------- */
+
+/* Index of the pool row for @fileid, or -1 (caller holds the lock). */
+static int memdb_pool_find(const struct memdb *m, uint64_t fileid)
+{
+    for (uint32_t idx = 0; idx < MEMDB_MAX_POOL; idx++) {
+        if (m->pool[idx].used && m->pool[idx].row.fileid == fileid) {
+            return (int)idx;
+        }
+    }
+    return -1;
+}
+
+static enum mds_status mem_prealloc_pool_insert(struct mds_catalogue *cat,
+    uint64_t fileid, uint32_t ds_id, const uint8_t *nfs_fh, uint32_t fh_len,
+    uint32_t owner_mds_id, uint32_t stripe_unit)
+{
+    struct memdb *m = memdb_of(cat);
+    struct mds_prealloc_pool_row *row;
+    int slot = -1;
+
+    if (fh_len > MDS_NFS_FH_MAX || (fh_len > 0 && nfs_fh == NULL)) {
+        return MDS_ERR_INVAL;
+    }
+    memdb_lock(m);
+    if (memdb_pool_find(m, fileid) >= 0) {
+        memdb_unlock(m);
+        return MDS_ERR_EXISTS;
+    }
+    for (uint32_t idx = 0; idx < MEMDB_MAX_POOL && slot < 0; idx++) {
+        if (!m->pool[idx].used) {
+            slot = (int)idx;
+        }
+    }
+    if (slot < 0) {
+        memdb_unlock(m);
+        return MDS_ERR_NOSPC;
+    }
+    row = &m->pool[slot].row;
+    memset(row, 0, sizeof(*row));
+    row->fileid = fileid;
+    row->ds_id = ds_id;
+    row->owner_mds_id = owner_mds_id;
+    row->stripe_unit = stripe_unit;
+    row->nfs_fh_len = fh_len;
+    if (fh_len > 0) {
+        memcpy(row->nfs_fh, nfs_fh, fh_len);
+    }
+    m->pool[slot].used = true;
+    memdb_unlock(m);
+    return MDS_OK;
+}
+
+/* Idempotent, like the RonDB delete: a missing row is success. */
+static enum mds_status mem_prealloc_pool_delete(struct mds_catalogue *cat,
+    uint64_t fileid)
+{
+    struct memdb *m = memdb_of(cat);
+    int idx;
+
+    memdb_lock(m);
+    idx = memdb_pool_find(m, fileid);
+    if (idx >= 0) {
+        m->pool[idx].used = false;
+    }
+    memdb_unlock(m);
+    return MDS_OK;
+}
+
+static enum mds_status mem_prealloc_pool_scan(struct mds_catalogue *cat,
+    uint32_t owner_mds_id, struct mds_prealloc_pool_row **rows_out,
+    uint32_t *n_out)
+{
+    struct memdb *m = memdb_of(cat);
+    struct mds_prealloc_pool_row *rows;
+    uint32_t count = 0;
+    uint32_t out = 0;
+
+    if (rows_out == NULL || n_out == NULL) {
+        return MDS_ERR_INVAL;
+    }
+    *rows_out = NULL;
+    *n_out = 0;
+    memdb_lock(m);
+    for (uint32_t idx = 0; idx < MEMDB_MAX_POOL; idx++) {
+        uint32_t owner = m->pool[idx].row.owner_mds_id;
+
+        if (m->pool[idx].used &&
+            (owner_mds_id == 0 || owner == 0 || owner == owner_mds_id)) {
+            count++;
+        }
+    }
+    if (count == 0) {
+        memdb_unlock(m);
+        return MDS_OK;
+    }
+    rows = malloc((size_t)count * sizeof(*rows));
+    if (rows == NULL) {
+        memdb_unlock(m);
+        return MDS_ERR_NOMEM;
+    }
+    for (uint32_t idx = 0; idx < MEMDB_MAX_POOL && out < count; idx++) {
+        uint32_t owner = m->pool[idx].row.owner_mds_id;
+
+        if (m->pool[idx].used &&
+            (owner_mds_id == 0 || owner == 0 || owner == owner_mds_id)) {
+            rows[out++] = m->pool[idx].row;
+        }
+    }
+    memdb_unlock(m);
+    *rows_out = rows;
+    *n_out = out;
+    return MDS_OK;
+}
+
+static enum mds_status mem_prealloc_pool_reclaim(struct mds_catalogue *cat,
+    uint64_t fileid, uint32_t ds_id, const uint8_t *nfs_fh, uint32_t fh_len,
+    uint32_t sweep_hint)
+{
+    struct memdb *m = memdb_of(cat);
+    int idx;
+
+    if (fh_len > MDS_NFS_FH_MAX || (fh_len > 0 && nfs_fh == NULL)) {
+        return MDS_ERR_INVAL;
+    }
+    memdb_lock(m);
+    idx = memdb_pool_find(m, fileid);
+    if (idx < 0) {
+        memdb_unlock(m);
+        return MDS_ERR_NOTFOUND;
+    }
+    if (memdb_gc_free_count(m) == 0) {
+        memdb_unlock(m);
+        return MDS_ERR_NOSPC;
+    }
+    memdb_gc_insert(m, fileid, ds_id, nfs_fh, fh_len, sweep_hint);
+    m->pool[idx].used = false;
+    memdb_unlock(m);
+    return MDS_OK;
+}
+
+static enum mds_status mem_ns_fileids_exist(struct mds_catalogue *cat,
+    const uint64_t *fileids, uint32_t count, uint8_t *exists_out)
+{
+    struct memdb *m = memdb_of(cat);
+
+    if (count > 0 && (fileids == NULL || exists_out == NULL)) {
+        return MDS_ERR_INVAL;
+    }
+    memdb_lock(m);
+    for (uint32_t idx = 0; idx < count; idx++) {
+        exists_out[idx] = (memdb_inode_find(m, fileids[idx]) >= 0) ? 1U : 0U;
+    }
+    memdb_unlock(m);
+    return MDS_OK;
+}
+
+/* -----------------------------------------------------------------------
  * Authority ops -- shard routing, cross-shard dirents, link anchors
  * ----------------------------------------------------------------------- */
 
@@ -4971,6 +5143,7 @@ static void memdb_free_tables(struct memdb *m)
     free(m->quota_rules);
     free(m->quota_usage);
     free(m->gc);
+    free(m->pool);
     free(m->remove_pending);
     free(m->shard_fids);
     free(m->ext_dirents);
@@ -5001,6 +5174,7 @@ static bool memdb_alloc_tables(struct memdb *m)
     m->quota_rules = calloc(MEMDB_MAX_QUOTA_RULES, sizeof(*m->quota_rules));
     m->quota_usage = calloc(MEMDB_MAX_QUOTA_USAGE, sizeof(*m->quota_usage));
     m->gc = calloc(MEMDB_MAX_GC, sizeof(*m->gc));
+    m->pool = calloc(MEMDB_MAX_POOL, sizeof(*m->pool));
     m->remove_pending = calloc(MEMDB_MAX_REMOVE_PENDING, sizeof(*m->remove_pending));
     m->shard_fids = calloc(MEMDB_MAX_SHARD_FIDS, sizeof(*m->shard_fids));
     m->ext_dirents = calloc(MEMDB_MAX_EXT_DIRENTS, sizeof(*m->ext_dirents));
@@ -5025,7 +5199,7 @@ static bool memdb_alloc_tables(struct memdb *m)
            m->layouts != NULL && m->recoveries != NULL && m->opens != NULL &&
            m->locks != NULL && m->delegs != NULL && m->clients != NULL &&
            m->sessions != NULL && m->drc_slots != NULL && m->nodes != NULL &&
-           m->partitions != NULL;
+           m->partitions != NULL && m->pool != NULL;
 }
 
 /* C7: release backend-owned state only; the dispatcher frees @cat. */
@@ -5058,7 +5232,7 @@ static enum mds_status mem_probe(struct mds_catalogue *cat)
  * ns_remove_known (the dispatcher falls back to ns_remove);
  * ns_readdir_plus (the dispatcher's ns_readdir + ns_getattr fallback
  * is exercised here; cookie resume goes through ns_readdir_plus_from);
- * prealloc_pool_* and backend_client_stats.
+ * backend_client_stats.
  * ----------------------------------------------------------------------- */
 
 static const struct mds_catalogue_ops memdb_lifecycle_ops = {
@@ -5129,9 +5303,11 @@ static const struct mds_authority_ops memdb_auth_ops = {
     .gc_dequeue                    = mem_gc_dequeue,
     .gc_count                      = mem_gc_count,
     .gc_peek_batch                 = mem_gc_peek_batch,
-    .prealloc_pool_insert          = NULL,
-    .prealloc_pool_delete          = NULL,
-    .prealloc_pool_scan            = NULL,
+    .prealloc_pool_insert          = mem_prealloc_pool_insert,
+    .prealloc_pool_delete          = mem_prealloc_pool_delete,
+    .prealloc_pool_scan            = mem_prealloc_pool_scan,
+    .prealloc_pool_reclaim         = mem_prealloc_pool_reclaim,
+    .ns_fileids_exist              = mem_ns_fileids_exist,
     .shard_fileid_get              = mem_shard_fileid_get,
     .shard_fileid_put              = mem_shard_fileid_put,
     .shard_fileid_del              = mem_shard_fileid_del,

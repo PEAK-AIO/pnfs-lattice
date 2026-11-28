@@ -66,7 +66,7 @@ are logged as `WARN:` and the default is kept.
 - `stripe_lease_duration_ms` — stripe lease duration (0..300000).  Default: 30000.  When non-zero, grants carry `FF_FLAGS_STRIPE_LEASE` and the MDS enforces per-(fileid, range) leases so concurrent clients on the same stripe wait or retry; 0 disables.
 - `auto_widen_lease_on_4k` — bool.  Default: true.  When a LAYOUTGET carries `loga_minlength = 4096` with an unbounded `loga_length` (the Linux page-cache writeback pattern), widen the stripe lease to the whole granted range instead of one page; see `compound_layout.c` (lease-scope block in `op_layoutget`).
 - `prealloc_pool_size` — DS pre-allocation placements cached per pool (uint32).  Default: 128.
-- `prealloc_ring_count` — pre-allocation refill rings / workers (0..64).  Default: 0 = engine default.
+- `prealloc_ring_count` — pre-allocation refill rings / workers (0..64).  Default: 0 = 4.  Every ring pre-creates on one of this MDS's DSes (rings share a DS when there are fewer DSes than rings), so all of `prealloc_pool_size` is usable and refill concurrency equals the ring count whatever the DS count.
 - `inline_enabled` — inline-data acceleration.  Default: false (the `hpc`, `ai_training`, `genomics` and `media` profiles set it true; the RonDB backend refuses `true`).
 - `inline_max_size` — max bytes stored inline (1..65536).  Default: 65536.
 ## HPC-Shared (wide-stripe) files

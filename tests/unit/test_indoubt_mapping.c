@@ -31,6 +31,7 @@
  */
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -185,7 +186,9 @@ static struct {
 	int  indoubt_fired;                    /* in-doubt returns so far */
 	int  calls_after_indoubt;              /* slot calls after the first */
 	char after_names[FAKE_AFTER_MAX][FAKE_NAME_MAX];
-	int  calls_other_threads;              /* background callers, not judged */
+	/* Background callers (the prealloc refill workers, several at
+	 * once), not judged. */
+	_Atomic int calls_other_threads;
 	int  pops;                             /* ds_prealloc_pop by fake creates */
 	int  total_calls;
 } g_fake;
@@ -195,7 +198,8 @@ static void fake_note(const char *slot)
 	size_t i;
 
 	if (!pthread_equal(pthread_self(), g_fake.owner)) {
-		g_fake.calls_other_threads++;
+		atomic_fetch_add_explicit(&g_fake.calls_other_threads, 1,
+					  memory_order_relaxed);
 		return;
 	}
 	g_fake.total_calls++;
@@ -431,6 +435,21 @@ AUTH_FWD(gc_count, (C, uint32_t *count), (R, count))
 AUTH_FWD(gc_peek_batch,
 	(C, struct mds_gc_entry *entries, uint32_t cap, uint32_t *n_out),
 	(R, entries, cap, n_out))
+AUTH_FWD(prealloc_pool_insert,
+	(C, uint64_t fileid, uint32_t ds_id, const uint8_t *fh, uint32_t fh_len,
+	 uint32_t owner, uint32_t stripe_unit),
+	(R, fileid, ds_id, fh, fh_len, owner, stripe_unit))
+AUTH_FWD(prealloc_pool_delete, (C, uint64_t fileid), (R, fileid))
+AUTH_FWD(prealloc_pool_scan,
+	(C, uint32_t owner, struct mds_prealloc_pool_row **rows, uint32_t *n_out),
+	(R, owner, rows, n_out))
+AUTH_FWD(prealloc_pool_reclaim,
+	(C, uint64_t fileid, uint32_t ds_id, const uint8_t *fh, uint32_t fh_len,
+	 uint32_t hint),
+	(R, fileid, ds_id, fh, fh_len, hint))
+AUTH_FWD(ns_fileids_exist,
+	(C, const uint64_t *fileids, uint32_t count, uint8_t *exists_out),
+	(R, fileids, count, exists_out))
 AUTH_FWD(shard_fileid_get, (C, uint64_t fileid, uint32_t *shard_id),
 	(R, fileid, shard_id))
 AUTH_FWD(shard_fileid_put, (C, T, uint64_t fileid, uint32_t shard_id),
@@ -754,6 +773,9 @@ static struct mds_catalogue *fake_setup(void)
 	AUTH_INSTALL(quota_usage_put);        AUTH_INSTALL(gc_enqueue);
 	AUTH_INSTALL(gc_peek);                AUTH_INSTALL(gc_dequeue);
 	AUTH_INSTALL(gc_count);               AUTH_INSTALL(gc_peek_batch);
+	AUTH_INSTALL(prealloc_pool_insert);   AUTH_INSTALL(prealloc_pool_delete);
+	AUTH_INSTALL(prealloc_pool_scan);     AUTH_INSTALL(prealloc_pool_reclaim);
+	AUTH_INSTALL(ns_fileids_exist);
 	AUTH_INSTALL(shard_fileid_get);       AUTH_INSTALL(shard_fileid_put);
 	AUTH_INSTALL(shard_fileid_del);       AUTH_INSTALL(ext_dirent_get);
 	AUTH_INSTALL(ext_dirent_put);         AUTH_INSTALL(ext_dirent_del);

@@ -278,6 +278,8 @@ static void test_prealloc_pool_nosupport(void)
     struct mds_catalogue cat = make_test_cat();
     struct mds_prealloc_pool_row *rows = NULL;
     uint8_t fh[8] = {0};
+    uint64_t fileids[1] = {42};
+    uint8_t exists[1] = {7};
     uint32_t n = 0;
 
     ASSERT_EQ(mds_cat_prealloc_pool_insert(&cat, 42, 1, fh, sizeof(fh), 1, 65536),
@@ -285,6 +287,14 @@ static void test_prealloc_pool_nosupport(void)
     ASSERT_EQ(mds_cat_prealloc_pool_scan(&cat, 1, &rows, &n), MDS_ERR_NOSUPPORT);
     ASSERT_EQ(n, 0U);
     ASSERT_EQ(mds_cat_prealloc_pool_delete(&cat, 42), MDS_ERR_NOSUPPORT);
+    ASSERT_EQ(mds_cat_prealloc_pool_reclaim(&cat, 42, 1, fh, sizeof(fh),
+                                            MDS_GC_SWEEP_GEOM(1, 1)),
+              MDS_ERR_NOSUPPORT);
+    ASSERT_EQ(mds_cat_ns_fileids_exist(&cat, fileids, 1, exists),
+              MDS_ERR_NOSUPPORT);
+    ASSERT_EQ(exists[0], 7);    /* untouched */
+    /* Nothing to look up: answered without the slot. */
+    ASSERT_EQ(mds_cat_ns_fileids_exist(&cat, NULL, 0, NULL), MDS_OK);
 }
 
 static void test_shard_fileid_nosupport(void)

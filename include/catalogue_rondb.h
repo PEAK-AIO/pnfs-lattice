@@ -667,6 +667,19 @@ int rondb_shim_prealloc_pool_delete(void *handle, uint64_t fileid);
 int rondb_shim_prealloc_pool_scan(void *handle, uint32_t owner_mds_id,
                                   struct mds_prealloc_pool_row **rows_out,
                                   uint32_t *n_out);
+/** In ONE transaction insert GC row `gc_seq` for the slot's DS file and
+ *  delete its pool row.  Returns 0 when both committed, 1 when the pool
+ *  row did not exist (nothing written), -1 on error. */
+int rondb_shim_prealloc_pool_reclaim(void *handle, uint64_t gc_seq,
+                                     uint64_t fileid, uint32_t ds_id,
+                                     const uint8_t *nfs_fh, uint32_t fh_len,
+                                     uint32_t owner_mds_id,
+                                     uint32_t sweep_hint);
+
+/** exists_out[i] = 1 when an mds_inodes row exists for fileids[i], else
+ *  0, using batched primary-key reads.  Returns 0 or -1. */
+int rondb_shim_inodes_exist(void *handle, const uint64_t *fileids,
+                            uint32_t count, uint8_t *exists_out);
 
 /* Shared 2PC journal (mds_rename_journal: PK=(txn_id, role)). */
 typedef int (*rondb_journal_scan_cb)(

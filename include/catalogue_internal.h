@@ -470,6 +470,14 @@ struct mds_authority_ops {
     enum mds_status (*prealloc_pool_scan)(struct mds_catalogue *cat,
         uint32_t owner_mds_id, struct mds_prealloc_pool_row **rows_out,
         uint32_t *n_out);
+    /* Insert the GC record for a slot's DS file and delete its pool row
+     * atomically; MDS_ERR_NOTFOUND (nothing written) if the row is gone. */
+    enum mds_status (*prealloc_pool_reclaim)(struct mds_catalogue *cat,
+        uint64_t fileid, uint32_t ds_id, const uint8_t *nfs_fh,
+        uint32_t fh_len, uint32_t sweep_hint);
+    /* exists_out[i] = 1 when fileids[i] is a live inode, else 0. */
+    enum mds_status (*ns_fileids_exist)(struct mds_catalogue *cat,
+        const uint64_t *fileids, uint32_t count, uint8_t *exists_out);
 
     /* Shard routing */
     enum mds_status (*shard_fileid_get)(struct mds_catalogue *cat,
