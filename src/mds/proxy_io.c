@@ -48,6 +48,7 @@
 #include "ds_nfs_rpc.h"
 #include "mds_op_metrics.h"
 #include "mds_log.h"
+#include "mds_metrics.h"
 #include "synth_uid.h"
 
 /* -----------------------------------------------------------------------
@@ -1023,33 +1024,44 @@ enum mds_status mds_proxy_ensure_ds_file(const struct mds_proxy_ctx *ctx,
 /* -----------------------------------------------------------------------
  * name_to_handle_at() FH extraction (primary, ~0.01ms syscall)
  *
- * On NFS v3 mounts, the VFS file_handle contains the DS's opaque
- * server FH at a fixed offset.  This avoids the ~2-5ms NFS3 RPC.
+ * On an NFS mount, name_to_handle_at() returns the Linux NFS client's own
+ * export handle (fs/nfs/export.c, nfs_encode_fh()), which embeds the DS
+ * server's opaque FH.  This avoids an NFS3 RPC on a new TCP connection.
  *
- * VFS handle layout (kernel 6.8+, NFSv3, handle_type=13):
- *   f_handle[0..11]  : VFS NFS wrapper (fs identity, opaque)
- *   f_handle[12..13] : uint16_t LE -- server FH size (e.g. 36)
- *   f_handle[14..]   : raw server FH bytes (opaque)
+ *   f_handle[0..7]   : u32 fileid high, u32 fileid low (client inode)
+ *   f_handle[8..11]  : u32 i_mode & S_IFMT (inode type)
+ *   f_handle[12..13] : u16 server FH size (struct nfs_fh.size)
+ *   f_handle[14..]   : raw server FH bytes, zero-padded to 4 bytes
+ *
+ * All fields are in host byte order.  The handle type the client
+ * reports is the handle length in 32-bit words, 3 + ceil((2 + size) / 4),
+ * so it follows the DS server's FH size rather than the kernel release:
+ * 11 for a 28-byte FH (ext4 or XFS export root), 12 for 32, 13 for 36,
+ * 14 for 40 (a sub-directory export on XFS), 15 for NetApp's 44 bytes.
+ * The kernel's own decoder (nfs_fh_to_dentry()) accepts a handle only when
+ * its type equals that computed length; the extractor below applies the
+ * same rule and also checks bounds, length and inode type, so a handle
+ * produced by any other filesystem is rejected and the caller falls back
+ * to the NFS3 RPC.
  * ----------------------------------------------------------------------- */
 
-/** NFS VFS handle types for an opaque server FH.
- *
- * The NFS client's exportfs encoding has produced two type values
- * across kernel releases for the same wrapper layout: 0x0d (13,
- * observed on 6.8-era kernels) and 0x0c (12, observed on newer
- * kernels; also the historical parent-less encoding).  Both carry
- * the identical f_handle payload this extractor parses -- wrapper
- * bytes 0..11, uint16 LE server-FH size at offset 12, raw server
- * FH bytes from offset 14 -- so accept either and let the
- * structural checks below (size bounds) do the real validation. */
-#define NFS_FH_HANDLE_TYPE          13
-#define NFS_FH_HANDLE_TYPE_NOPARENT 12
+/** Words before the embedded struct nfs_fh (fileid hi, fileid lo, type). */
+#define NFS_VFS_FH_WRAPPER_WORDS 3U
+
+/** Byte offset of the inode-type word within f_handle. */
+#define NFS_VFS_FH_TYPE_OFFSET 8U
 
 /** Byte offset of the nfs_fh.size field within f_handle. */
-#define NFS_VFS_FH_SIZE_OFFSET 12
+#define NFS_VFS_FH_SIZE_OFFSET 12U
 
 /** Byte offset of the server FH data within f_handle. */
-#define NFS_VFS_FH_DATA_OFFSET 14
+#define NFS_VFS_FH_DATA_OFFSET 14U
+
+/** Largest handle the kernel will encode or decode (MAX_HANDLE_SZ). */
+#define NFS_VFS_FH_MAX_BYTES 128U
+
+/** Smallest well-formed handle: the wrapper plus one word of nfs_fh. */
+#define NFS_VFS_FH_MIN_BYTES ((NFS_VFS_FH_WRAPPER_WORDS + 1U) * 4U)
 
 int mds_proxy_extract_server_fh(const uint8_t *f_handle,
                                 uint32_t handle_bytes,
@@ -1058,29 +1070,42 @@ int mds_proxy_extract_server_fh(const uint8_t *f_handle,
                                 uint8_t *fh_out, uint32_t fh_cap,
                                 uint32_t *fh_len)
 {
+    uint32_t inode_type;
     uint16_t server_fh_size;
+    uint32_t expected_bytes;
 
     if (f_handle == NULL || fh_out == NULL || fh_len == NULL) {
         return -1;
     }
 
-    /* Validate handle type -- must be an NFS opaque FH (either
-     * encoding; see the NFS_FH_HANDLE_TYPE* comment above). */
-    if (handle_type != NFS_FH_HANDLE_TYPE &&
-        handle_type != NFS_FH_HANDLE_TYPE_NOPARENT) {
+    /* Bounds: a whole number of 32-bit words, never above MAX_HANDLE_SZ. */
+    if (handle_bytes < NFS_VFS_FH_MIN_BYTES ||
+        handle_bytes > NFS_VFS_FH_MAX_BYTES ||
+        (handle_bytes % 4U) != 0U) {
         return -1;
     }
 
-    /* Extract server FH size (uint16 LE at offset 12 in f_handle). */
-    if (handle_bytes < NFS_VFS_FH_DATA_OFFSET + 1) {
+    /* Type: the NFS client reports its handle length in words. */
+    if (handle_type < 0 || (uint32_t)handle_type != handle_bytes / 4U) {
         return -1;
     }
-    server_fh_size = (uint16_t)f_handle[NFS_VFS_FH_SIZE_OFFSET]
-                   | ((uint16_t)f_handle[NFS_VFS_FH_SIZE_OFFSET + 1] << 8);
 
-    if (server_fh_size == 0 || server_fh_size > fh_cap ||
-        (uint32_t)(NFS_VFS_FH_DATA_OFFSET + server_fh_size) >
-            handle_bytes) {
+    /* DS data files are regular files; anything else is not our layout. */
+    memcpy(&inode_type, &f_handle[NFS_VFS_FH_TYPE_OFFSET], sizeof(inode_type));
+    if (inode_type != (uint32_t)S_IFREG) {
+        return -1;
+    }
+
+    memcpy(&server_fh_size, &f_handle[NFS_VFS_FH_SIZE_OFFSET],
+           sizeof(server_fh_size));
+    if (server_fh_size == 0U || server_fh_size > fh_cap) {
+        return -1;
+    }
+
+    /* Length: exactly the wrapper plus the padded struct nfs_fh. */
+    expected_bytes = 4U * (NFS_VFS_FH_WRAPPER_WORDS +
+                           (2U + (uint32_t)server_fh_size + 3U) / 4U);
+    if (expected_bytes != handle_bytes) {
         return -1;
     }
 
@@ -1088,11 +1113,10 @@ int mds_proxy_extract_server_fh(const uint8_t *f_handle,
      * The server FH is OPAQUE (RFC 8435 §2.1): flex-files layouts
      * hand these bytes to the client verbatim, so the MDS must not
      * interpret them.  knfsd (0x01 version byte first), NetApp
-     * ONTAP (48/56/60-byte v3 FHs leading with the n3_utility
-     * version/flags byte), and any other server all pass the
-     * default path.  The optional strict mode pins the legacy
-     * Linux-knfsd version byte for all-knfsd deployments
-     * (ds_fh_format = knfsd).
+     * ONTAP (44-byte v3 FHs leading with the n3_utility version/flags
+     * byte), and any other server all pass the default path.  The
+     * optional strict mode pins the legacy Linux-knfsd version byte
+     * for all-knfsd deployments (ds_fh_format = knfsd).
      */
     if (knfsd_strict &&
         f_handle[NFS_VFS_FH_DATA_OFFSET] != 0x01) {
@@ -1104,6 +1128,13 @@ int mds_proxy_extract_server_fh(const uint8_t *f_handle,
     return 0;
 }
 
+/** Outcome of one name_to_handle_at() capture attempt. */
+enum fh_capture_result {
+    FH_CAPTURE_OK = 0,
+    FH_CAPTURE_SYSCALL_FAILED,  /**< name_to_handle_at() failed; errno set. */
+    FH_CAPTURE_UNSUPPORTED      /**< Handle is not the NFS client format. */
+};
+
 /**
  * Extract the DS server FH via name_to_handle_at().
  *
@@ -1112,27 +1143,42 @@ int mds_proxy_extract_server_fh(const uint8_t *f_handle,
  * @param fh_out        Receives raw server FH bytes.
  * @param fh_cap        Capacity of fh_out.
  * @param fh_len        Receives actual FH length.
- * @return 0 on success, -1 on failure (caller should fall back to RPC).
+ * @param handle_type   Receives the reported handle type (diagnostics).
+ * @param handle_bytes  Receives the reported handle length (diagnostics).
+ * @return FH_CAPTURE_OK, or why the caller must fall back to the RPC.
  */
-static int proxy_name_to_handle(const char *path, bool knfsd_strict,
-                                uint8_t *fh_out, uint32_t fh_cap,
-                                uint32_t *fh_len)
+static enum fh_capture_result proxy_name_to_handle(const char *path,
+                                                   bool knfsd_strict,
+                                                   uint8_t *fh_out,
+                                                   uint32_t fh_cap,
+                                                   uint32_t *fh_len,
+                                                   int *handle_type,
+                                                   uint32_t *handle_bytes)
 {
-    /* file_handle: handle_bytes(4) + handle_type(4) + f_handle[]. */
-    uint8_t buf[sizeof(struct file_handle) + 128];
+    /* file_handle: handle_bytes(4) + handle_type(4) + f_handle[]; the
+     * buffer is aligned for the struct it is accessed through. */
+    _Alignas(struct file_handle) uint8_t buf[sizeof(struct file_handle) +
+                                             NFS_VFS_FH_MAX_BYTES];
     struct file_handle *fh = (struct file_handle *)buf;
     int mount_id = 0;
 
-    fh->handle_bytes = 128;
+    *handle_type = -1;
+    *handle_bytes = 0;
+    fh->handle_bytes = NFS_VFS_FH_MAX_BYTES;
 
     if (name_to_handle_at(AT_FDCWD, path, fh, &mount_id, 0) != 0) {
-        return -1;
+        return FH_CAPTURE_SYSCALL_FAILED;
     }
+    *handle_type = fh->handle_type;
+    *handle_bytes = (uint32_t)fh->handle_bytes;
 
-    return mds_proxy_extract_server_fh(fh->f_handle,
-                                       (uint32_t)fh->handle_bytes,
-                                       fh->handle_type, knfsd_strict,
-                                       fh_out, fh_cap, fh_len);
+    if (mds_proxy_extract_server_fh(fh->f_handle,
+                                    (uint32_t)fh->handle_bytes,
+                                    fh->handle_type, knfsd_strict,
+                                    fh_out, fh_cap, fh_len) != 0) {
+        return FH_CAPTURE_UNSUPPORTED;
+    }
+    return FH_CAPTURE_OK;
 }
 
 /*
@@ -1150,6 +1196,10 @@ static bool ensure_ds_file_fh_syscall(const struct mds_proxy_ctx *ctx,
     char file_path[MDS_MAX_PATH];
     int fd;
     struct timespec t0, t1, t2;
+    enum fh_capture_result res;
+    int handle_type;
+    uint32_t handle_bytes;
+    int saved_errno;
 
     clock_gettime(CLOCK_MONOTONIC, &t0);
 
@@ -1177,8 +1227,11 @@ static bool ensure_ds_file_fh_syscall(const struct mds_proxy_ctx *ctx,
 
     /* Extract server FH via syscall. */
     errno = 0;
-    if (proxy_name_to_handle(file_path, ctx->fh_knfsd_strict,
-                             fh_out, *fh_len, fh_len) == 0) {
+    res = proxy_name_to_handle(file_path, ctx->fh_knfsd_strict,
+                               fh_out, *fh_len, fh_len,
+                               &handle_type, &handle_bytes);
+    saved_errno = errno;
+    if (res == FH_CAPTURE_OK) {
         clock_gettime(CLOCK_MONOTONIC, &t2);
         {
             int64_t open_us = (t1.tv_sec - t0.tv_sec) * 1000000LL
@@ -1192,11 +1245,18 @@ static bool ensure_ds_file_fh_syscall(const struct mds_proxy_ctx *ctx,
         }
         return true;
     }
-    /* name_to_handle_at failed -- fall through to RPC. */
-    MDS_LOG_WARN(LOG_COMP_MDS,
-        "ensure_ds_file_fh: name_to_handle_at path failed "
-        "(path=%s errno=%d) -- falling back to NFS3 RPC",
-        file_path, errno);
+    /* No usable handle from the syscall -- fall through to RPC. */
+    if (res == FH_CAPTURE_UNSUPPORTED) {
+        MDS_LOG_WARN(LOG_COMP_MDS,
+            "ensure_ds_file_fh: file handle not in the NFS client format "
+            "(path=%s type=%d bytes=%u) -- falling back to NFS3 RPC",
+            file_path, handle_type, (unsigned)handle_bytes);
+    } else {
+        MDS_LOG_WARN(LOG_COMP_MDS,
+            "ensure_ds_file_fh: name_to_handle_at failed "
+            "(path=%s errno=%d) -- falling back to NFS3 RPC",
+            file_path, saved_errno);
+    }
     return false;
 }
 
@@ -1251,9 +1311,12 @@ static enum mds_status ensure_ds_file_fh_rpc(const struct mds_proxy_ctx *ctx,
  * Primary path: create the file via the local NFS mount, then
  * extract the server FH with name_to_handle_at() (~0.01ms).
  *
- * Fallback: if name_to_handle_at() fails (DS not mounted, wrong
- * kernel, handle format mismatch), fall back to NFS3 MOUNT +
- * LOOKUP RPC (~2-5ms).
+ * Fallback: if name_to_handle_at() fails, or the handle is not in the
+ * NFS client's format (e.g. the DS is not mounted), fall back to NFS3
+ * MOUNT + LOOKUP RPC on a new TCP connection.
+ *
+ * Every call is counted in g_branch_metrics.ds_fh_capture_{syscall,
+ * rpc,failed}.
  *
  * @param ctx       Proxy context.
  * @param ds_id     Data server ID.
@@ -1271,6 +1334,7 @@ enum mds_status mds_proxy_ensure_ds_file_fh(
     uint8_t *fh_out, uint32_t *fh_len)
 {
     const char *mount;
+    enum mds_status st;
 
     if (ctx == NULL || fh_out == NULL || fh_len == NULL) {
         return MDS_ERR_INVAL;
@@ -1290,12 +1354,60 @@ enum mds_status mds_proxy_ensure_ds_file_fh(
     if (mount != NULL &&
         ensure_ds_file_fh_syscall(ctx, mount, fileid, stripe, mirror,
                                   fh_out, fh_len)) {
+        atomic_fetch_add_explicit(&g_branch_metrics.ds_fh_capture_syscall,
+                                  1, memory_order_relaxed);
         return MDS_OK;
     }
 
     /* Fallback: NFS3 MOUNT + LOOKUP RPC to the DS. */
-    return ensure_ds_file_fh_rpc(ctx, ds_id, fileid, stripe, mirror,
-                                 fh_out, fh_len);
+    st = ensure_ds_file_fh_rpc(ctx, ds_id, fileid, stripe, mirror,
+                               fh_out, fh_len);
+    atomic_fetch_add_explicit(st == MDS_OK
+                                  ? &g_branch_metrics.ds_fh_capture_rpc
+                                  : &g_branch_metrics.ds_fh_capture_failed,
+                              1, memory_order_relaxed);
+    return st;
+}
+
+enum mds_status mds_proxy_ds_file_fh_lookup(
+    const struct mds_proxy_ctx *ctx,
+    uint32_t ds_id, uint64_t fileid,
+    uint32_t stripe, uint32_t mirror,
+    uint8_t *fh_out, uint32_t *fh_len)
+{
+    char file_path[MDS_MAX_PATH];
+    const char *mount;
+    enum fh_capture_result res;
+    int handle_type;
+    uint32_t handle_bytes;
+    int saved_errno;
+
+    if (ctx == NULL || fh_out == NULL || fh_len == NULL || *fh_len == 0) {
+        return MDS_ERR_INVAL;
+    }
+    if (ds_id >= MDS_PROXY_MAX_DS || !ctx->mounts[ds_id].registered) {
+        return MDS_ERR_NOTFOUND;
+    }
+    mount = find_mount(ctx, ds_id);
+    if (mount == NULL ||
+        build_ds_path(file_path, sizeof(file_path), mount,
+                      fileid, stripe, mirror) != 0) {
+        return MDS_ERR_NOTFOUND;
+    }
+
+    errno = 0;
+    res = proxy_name_to_handle(file_path, ctx->fh_knfsd_strict,
+                               fh_out, *fh_len, fh_len,
+                               &handle_type, &handle_bytes);
+    saved_errno = errno;
+    if (res == FH_CAPTURE_OK) {
+        return MDS_OK;
+    }
+    if (res == FH_CAPTURE_UNSUPPORTED) {
+        return MDS_ERR_NOSUPPORT;
+    }
+    return (saved_errno == ENOENT || saved_errno == ESTALE)
+               ? MDS_ERR_NOTFOUND : MDS_ERR_IO;
 }
 
 /* -----------------------------------------------------------------------

@@ -102,6 +102,13 @@ void mds_proxy_set_fh_knfsd_strict(struct mds_proxy_ctx *ctx,
  * Parse a VFS file_handle payload from an NFS mount and extract the
  * embedded opaque server FH.
  *
+ * The payload must be exactly the Linux NFS client's export handle for a
+ * regular file: a whole number of 32-bit words between 16 and 128 bytes,
+ * a handle type equal to its length in words (as the kernel's own
+ * decoder requires), the S_IFREG inode type, and an embedded server FH
+ * size (1..@a fh_cap) that accounts for the full length.  The server FH
+ * bytes themselves are opaque (knfsd, NetApp ONTAP and any other server).
+ *
  * Exposed for unit testing; production callers go through
  * mds_proxy_ensure_ds_file_fh().
  *
@@ -112,7 +119,7 @@ void mds_proxy_set_fh_knfsd_strict(struct mds_proxy_ctx *ctx,
  * @param fh_out        Receives the server FH bytes.
  * @param fh_cap        Capacity of @a fh_out.
  * @param fh_len        Receives the server FH length.
- * @return 0 on success, -1 on validation failure.
+ * @return 0 on success, -1 on validation failure (nothing written).
  */
 int mds_proxy_extract_server_fh(const uint8_t *f_handle,
                                 uint32_t handle_bytes,
@@ -269,10 +276,39 @@ enum mds_status mds_proxy_unlink_ds_file(const struct mds_proxy_ctx *ctx,
  *
  * Primary: creates the file via local NFS mount, then uses
  * name_to_handle_at() syscall to extract the server FH (~0.01ms).
- * Fallback: NFS3 MOUNT + LOOKUP RPC to the DS (~2-5ms) when the
- * syscall path fails (DS not mounted, kernel incompatibility).
+ * Fallback: NFS3 MOUNT + LOOKUP RPC to the DS on a new TCP connection
+ * when the syscall path fails (DS not mounted, or a handle that is not
+ * in the NFS client format).  Outcomes are counted in
+ * g_branch_metrics.ds_fh_capture_{syscall,rpc,failed}.
  */
 enum mds_status mds_proxy_ensure_ds_file_fh(
+    const struct mds_proxy_ctx *ctx,
+    uint32_t ds_id, uint64_t fileid,
+    uint32_t stripe, uint32_t mirror,
+    uint8_t *fh_out, uint32_t *fh_len);
+
+/**
+ * Return the NFS file handle of an existing DS data file.
+ *
+ * Uses name_to_handle_at() on the local NFS mount only: it never creates
+ * the file and never falls back to an NFS3 RPC.  Used to check that a
+ * DS still holds the files a pre-creation pool row refers to.
+ *
+ * @param ctx       Proxy context.
+ * @param ds_id     Data server ID.
+ * @param fileid    MDS file ID.
+ * @param stripe    Stripe index.
+ * @param mirror    Mirror index.
+ * @param fh_out    Receives the server FH bytes.
+ * @param fh_len    In: capacity of @a fh_out (> 0).  Out: FH length.
+ * @return MDS_OK; MDS_ERR_NOTFOUND if the DS is not mounted or the file
+ *         does not exist; MDS_ERR_NOSUPPORT if the handle is not in the
+ *         NFS client format (cannot be checked); MDS_ERR_IO otherwise;
+ *         MDS_ERR_INVAL on bad arguments.
+ *
+ * Thread safety: safe; reads only immutable context state.
+ */
+enum mds_status mds_proxy_ds_file_fh_lookup(
     const struct mds_proxy_ctx *ctx,
     uint32_t ds_id, uint64_t fileid,
     uint32_t stripe, uint32_t mirror,

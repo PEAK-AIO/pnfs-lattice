@@ -521,79 +521,194 @@ static void test_proxy_read_mirror_failover(void)
     rm_ds_dir(ds_b_path);
 }
 
-/* ----------------------------------------------------------------------- */
-/* test_extract_server_fh_formats -- the opaque default accepts knfsd
- * AND NetApp ONTAP server FHs (RFC 8435: DS FHs are opaque); strict
- * knfsd mode pins the legacy 0x01 first byte.
+/* -----------------------------------------------------------------------
+ * File-handle extraction.  The payload of name_to_handle_at() on an NFS
+ * mount is the Linux NFS client's export handle (fs/nfs/export.c,
+ * nfs_encode_fh()): fileid hi/lo, i_mode & S_IFMT, struct nfs_fh
+ * { u16 size; u8 data[]; } and zero padding to 4 bytes, all in host byte
+ * order, with a handle type equal to the length in 32-bit words.
  * ----------------------------------------------------------------------- */
 
-/** Build a synthetic VFS f_handle payload: 12-byte NFS wrapper,
- *  uint16 LE server-FH size at offset 12, raw server FH from 14. */
+/** Build a handle exactly as nfs_encode_fh() does.  Returns its length;
+ *  *type_out receives the type the kernel reports (length in words). */
 static uint32_t mk_vfs_fh(uint8_t *buf, uint32_t cap,
-                          const uint8_t *server_fh, uint16_t fh_size)
+                          const uint8_t *server_fh, uint16_t fh_size,
+                          uint32_t inode_type, int *type_out)
 {
-    ASSERT_TRUE((uint32_t)(14 + fh_size) <= cap);
-    memset(buf, 0xAA, 12);            /* opaque NFS wrapper bytes */
-    buf[12] = (uint8_t)(fh_size & 0xFF);
-    buf[13] = (uint8_t)(fh_size >> 8);
+    const uint32_t fileid_hi = 0;
+    const uint32_t fileid_lo = 0x00da1b2cU;
+    uint32_t words = 3U + (2U + (uint32_t)fh_size + 3U) / 4U;
+    uint32_t len = words * 4U;
+
+    ASSERT_TRUE(len <= cap);
+    memset(buf, 0, len);
+    memcpy(buf, &fileid_hi, sizeof(fileid_hi));
+    memcpy(buf + 4, &fileid_lo, sizeof(fileid_lo));
+    memcpy(buf + 8, &inode_type, sizeof(inode_type));
+    memcpy(buf + 12, &fh_size, sizeof(fh_size));
     memcpy(buf + 14, server_fh, fh_size);
-    return (uint32_t)(14 + fh_size);
+    *type_out = (int)words;
+    return len;
 }
 
-static void test_extract_server_fh_formats(void)
+/** Fill a server FH with a recognisable pattern and a given first byte. */
+static void mk_server_fh(uint8_t *fh, uint16_t size, uint8_t first)
+{
+    for (uint16_t idx = 0; idx < size; idx++) {
+        fh[idx] = (uint8_t)(0x40U + idx);
+    }
+    fh[0] = first;
+}
+
+/* test_extract_server_fh_sizes -- every DS FH size seen in practice is
+ * accepted: ext4/XFS export roots (28, 32), sub-directory exports (36,
+ * 40), NetApp ONTAP (44) and larger opaque handles up to the NFSv3
+ * maximum (64).  Strict knfsd mode still pins the 0x01 first byte. */
+static void test_extract_server_fh_sizes(void)
+{
+    static const uint16_t sizes[] = { 28, 32, 36, 40, 44, 48, 56, 60, 64 };
+    uint8_t vfs[160];
+    uint8_t server_fh[64];
+    uint8_t out[128];
+    uint32_t vlen;
+    uint32_t olen;
+    int type;
+
+    for (size_t idx = 0; idx < sizeof(sizes) / sizeof(sizes[0]); idx++) {
+        /* knfsd handle: version byte 0x01 first. */
+        mk_server_fh(server_fh, sizes[idx], 0x01);
+        vlen = mk_vfs_fh(vfs, sizeof(vfs), server_fh, sizes[idx],
+                         (uint32_t)S_IFREG, &type);
+        olen = 0;
+        ASSERT_EQ(mds_proxy_extract_server_fh(vfs, vlen, type, false,
+                                              out, sizeof(out), &olen), 0);
+        ASSERT_EQ(olen, (uint32_t)sizes[idx]);
+        ASSERT_EQ(memcmp(out, server_fh, sizes[idx]), 0);
+        ASSERT_EQ(mds_proxy_extract_server_fh(vfs, vlen, type, true,
+                                              out, sizeof(out), &olen), 0);
+
+        /* Opaque third-party handle (NetApp n3_utility byte 0x22):
+         * accepted by default, rejected only by strict knfsd mode. */
+        mk_server_fh(server_fh, sizes[idx], 0x22);
+        vlen = mk_vfs_fh(vfs, sizeof(vfs), server_fh, sizes[idx],
+                         (uint32_t)S_IFREG, &type);
+        olen = 0;
+        ASSERT_EQ(mds_proxy_extract_server_fh(vfs, vlen, type, false,
+                                              out, sizeof(out), &olen), 0);
+        ASSERT_EQ(olen, (uint32_t)sizes[idx]);
+        ASSERT_EQ(memcmp(out, server_fh, sizes[idx]), 0);
+        ASSERT_EQ(mds_proxy_extract_server_fh(vfs, vlen, type, true,
+                                              out, sizeof(out), &olen), -1);
+    }
+}
+
+/* test_extract_server_fh_rejects -- each structural rule rejects on its
+ * own, and a rejected call leaves the outputs untouched. */
+static void test_extract_server_fh_rejects(void)
 {
     uint8_t vfs[160];
+    uint8_t server_fh[64];
     uint8_t out[128];
-    uint8_t knfsd_fh[36];
-    uint8_t ontap_fh[60];
+    const uint32_t sentinel = 0xdeadbeefU;
     uint32_t vlen;
-    uint32_t olen = 0;
+    uint32_t olen = sentinel;
+    uint32_t dir_type = (uint32_t)S_IFDIR;
+    uint16_t size_field;
+    int type;
 
-    /* Linux knfsd FH: version byte 0x01 first. */
-    memset(knfsd_fh, 0x5C, sizeof(knfsd_fh));
-    knfsd_fh[0] = 0x01;
+    mk_server_fh(server_fh, 40, 0x01);
+    vlen = mk_vfs_fh(vfs, sizeof(vfs), server_fh, 40, (uint32_t)S_IFREG, &type);
+    ASSERT_EQ(vlen, 56U);
+    ASSERT_EQ(type, 14);
 
-    /* NetApp ONTAP NFSv3 FH (rev2, 60 bytes): n3_utility carries
-     * the FH version in bits[3:0] (0x02) plus flag bits on top
-     * (NFS3NG_FH_NFLEXCACHE 0x20 here) -- NOT knfsd's 0x01. */
-    memset(ontap_fh, 0x7E, sizeof(ontap_fh));
-    ontap_fh[0] = 0x22;
-
-    /* knfsd FH accepted in both modes, both VFS handle types. */
-    vlen = mk_vfs_fh(vfs, sizeof(vfs), knfsd_fh,
-                     (uint16_t)sizeof(knfsd_fh));
+    /* Type must equal the length in words: the old 12/13 allow-list and
+     * local-filesystem types (e.g. 1 = FILEID_INO32_GEN) are refused. */
     ASSERT_EQ(mds_proxy_extract_server_fh(vfs, vlen, 13, false,
-                                          out, sizeof(out), &olen), 0);
-    ASSERT_EQ(olen, (uint32_t)sizeof(knfsd_fh));
-    ASSERT_EQ(memcmp(out, knfsd_fh, sizeof(knfsd_fh)), 0);
-    ASSERT_EQ(mds_proxy_extract_server_fh(vfs, vlen, 12, true,
-                                          out, sizeof(out), &olen), 0);
-
-    /* NetApp FH: accepted by the opaque default... */
-    vlen = mk_vfs_fh(vfs, sizeof(vfs), ontap_fh,
-                     (uint16_t)sizeof(ontap_fh));
-    ASSERT_EQ(mds_proxy_extract_server_fh(vfs, vlen, 13, false,
-                                          out, sizeof(out), &olen), 0);
-    ASSERT_EQ(olen, (uint32_t)sizeof(ontap_fh));
-    ASSERT_EQ(memcmp(out, ontap_fh, sizeof(ontap_fh)), 0);
-
-    /* ...but rejected by the legacy strict-knfsd mode. */
-    ASSERT_EQ(mds_proxy_extract_server_fh(vfs, vlen, 13, true,
                                           out, sizeof(out), &olen), -1);
-
-    /* Structural rejects apply in every mode: non-NFS handle type,
-     * zero size, size beyond the payload, size beyond capacity. */
+    ASSERT_EQ(mds_proxy_extract_server_fh(vfs, vlen, 15, false,
+                                          out, sizeof(out), &olen), -1);
     ASSERT_EQ(mds_proxy_extract_server_fh(vfs, vlen, 1, false,
                                           out, sizeof(out), &olen), -1);
-    vfs[12] = 0; vfs[13] = 0;                      /* size = 0 */
-    ASSERT_EQ(mds_proxy_extract_server_fh(vfs, vlen, 13, false,
+    ASSERT_EQ(mds_proxy_extract_server_fh(vfs, vlen, -1, false,
                                           out, sizeof(out), &olen), -1);
-    vfs[12] = (uint8_t)(sizeof(ontap_fh) + 1);     /* beyond payload */
-    ASSERT_EQ(mds_proxy_extract_server_fh(vfs, vlen, 13, false,
+
+    /* Length: not a whole number of words, too short, too long. */
+    ASSERT_EQ(mds_proxy_extract_server_fh(vfs, vlen - 2, type, false,
                                           out, sizeof(out), &olen), -1);
-    vfs[12] = (uint8_t)sizeof(ontap_fh);           /* restore size */
-    ASSERT_EQ(mds_proxy_extract_server_fh(vfs, vlen, 13, false,
+    ASSERT_EQ(mds_proxy_extract_server_fh(vfs, 12, 3, false,
+                                          out, sizeof(out), &olen), -1);
+    ASSERT_EQ(mds_proxy_extract_server_fh(vfs, 132, 33, false,
+                                          out, sizeof(out), &olen), -1);
+
+    /* Embedded size must account for the whole length. */
+    size_field = 36;
+    memcpy(vfs + 12, &size_field, sizeof(size_field));
+    ASSERT_EQ(mds_proxy_extract_server_fh(vfs, vlen, type, false,
+                                          out, sizeof(out), &olen), -1);
+    size_field = 0;
+    memcpy(vfs + 12, &size_field, sizeof(size_field));
+    ASSERT_EQ(mds_proxy_extract_server_fh(vfs, vlen, type, false,
+                                          out, sizeof(out), &olen), -1);
+    size_field = 40;
+    memcpy(vfs + 12, &size_field, sizeof(size_field));
+
+    /* Capacity smaller than the server FH. */
+    ASSERT_EQ(mds_proxy_extract_server_fh(vfs, vlen, type, false,
                                           out, 32, &olen), -1);
+
+    /* Only regular files are DS data files. */
+    memcpy(vfs + 8, &dir_type, sizeof(dir_type));
+    ASSERT_EQ(mds_proxy_extract_server_fh(vfs, vlen, type, false,
+                                          out, sizeof(out), &olen), -1);
+
+    /* NULL arguments. */
+    ASSERT_EQ(mds_proxy_extract_server_fh(NULL, vlen, type, false,
+                                          out, sizeof(out), &olen), -1);
+    ASSERT_EQ(mds_proxy_extract_server_fh(vfs, vlen, type, false,
+                                          NULL, sizeof(out), &olen), -1);
+    ASSERT_EQ(mds_proxy_extract_server_fh(vfs, vlen, type, false,
+                                          out, sizeof(out), NULL), -1);
+
+    ASSERT_EQ(olen, sentinel);
+}
+
+/* test_ds_file_fh_lookup -- the lookup never creates a file, reports a
+ * missing file or unregistered DS as NOTFOUND, and does not accept a
+ * handle from a local (non-NFS) filesystem. */
+static void test_ds_file_fh_lookup(void)
+{
+    struct mds_proxy_ctx *proxy;
+    char *ds_path = make_ds_dir();
+    char probe[4200];
+    uint8_t fh[MDS_NFS_FH_MAX];
+    uint32_t fh_len;
+    enum mds_status st;
+
+    ASSERT_EQ(mds_proxy_ctx_create(&proxy), MDS_OK);
+    ASSERT_EQ(mds_proxy_mount_set(proxy, 7, ds_path), MDS_OK);
+    ASSERT_EQ(mds_proxy_ensure_ds_file(proxy, 7, 100, 0, 0), MDS_OK);
+
+    fh_len = sizeof(fh);
+    st = mds_proxy_ds_file_fh_lookup(proxy, 7, 100, 0, 0, fh, &fh_len);
+    ASSERT_TRUE(st == MDS_ERR_NOSUPPORT || st == MDS_ERR_IO);
+
+    fh_len = sizeof(fh);
+    ASSERT_EQ(mds_proxy_ds_file_fh_lookup(proxy, 7, 101, 0, 0, fh, &fh_len),
+              MDS_ERR_NOTFOUND);
+    snprintf(probe, sizeof(probe), "%s/data/101_0_0", ds_path);
+    ASSERT_TRUE(access(probe, F_OK) != 0);
+
+    fh_len = sizeof(fh);
+    ASSERT_EQ(mds_proxy_ds_file_fh_lookup(proxy, 8, 100, 0, 0, fh, &fh_len),
+              MDS_ERR_NOTFOUND);
+    fh_len = 0;
+    ASSERT_EQ(mds_proxy_ds_file_fh_lookup(proxy, 7, 100, 0, 0, fh, &fh_len),
+              MDS_ERR_INVAL);
+    ASSERT_EQ(mds_proxy_ds_file_fh_lookup(NULL, 7, 100, 0, 0, fh, &fh_len),
+              MDS_ERR_INVAL);
+
+    mds_proxy_ctx_destroy(proxy);
+    rm_ds_dir(ds_path);
 }
 
 /* -----------------------------------------------------------------------
@@ -604,7 +719,9 @@ int main(void)
 {
     fprintf(stdout, "Running proxy I/O tests:\n");
 
-    RUN_TEST(test_extract_server_fh_formats);
+    RUN_TEST(test_extract_server_fh_sizes);
+    RUN_TEST(test_extract_server_fh_rejects);
+    RUN_TEST(test_ds_file_fh_lookup);
     RUN_TEST(test_proxy_read_write);
     RUN_TEST(test_proxy_read_eof);
     RUN_TEST(test_proxy_mirror_write);
