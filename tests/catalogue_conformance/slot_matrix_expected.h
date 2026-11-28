@@ -22,7 +22,10 @@
  * slots, no bootstrap, no native handle.  layoutget_fused stays absent:
  * it is a fused fast path with an explicit dispatcher fallback and
  * tests/unit/test_catalogue.c pins mds_coord_layoutget_fused_supported()
- * false for memdb; flipping that is a one-row change here.
+ * false for memdb; flipping that is a one-row change here.  The DS
+ * pre-creation pool slots (prealloc_pool_*, ns_fileids_exist) are
+ * present so the unit tests run pool recovery and reclamation through
+ * the real pre-creation engine.
  *
  * rondb column: rondb_authority_ops / rondb_coordination_ops in
  * src/catalogue/catalogue_rondb.c (both authority tables populate the
@@ -44,11 +47,12 @@
  * (catalogue_fdb_cluster.c).  backend_client_stats is present (the
  * transaction runner's counters -- network waits, attempts, commits,
  * retries -- in the RonDB shim's shape, so the round-trip accounting is
- * measured the same way on both stores).  prealloc_pool_* stay absent
- * like on memdb, the changefeed slots like on memdb (no changefeed),
- * backend_handle because there is no native handle to expose;
- * ns_readdir_plus stays absent by design (the cookie cursor
- * ns_readdir_plus_from is the fused path, as on memdb).
+ * measured the same way on both stores).  The DS pre-creation pool slots
+ * (prealloc_pool_*, ns_fileids_exist) stay absent, so the pool runs in
+ * memory only; the changefeed slots stay absent like on memdb (no
+ * changefeed); backend_handle stays absent because there is no native
+ * handle to expose; ns_readdir_plus stays absent by design (the cookie
+ * cursor ns_readdir_plus_from is the fused path, as on memdb).
  *
  * daos column: the DAOS backend (src/catalogue/catalogue_daos*.c) is
  * built to the fdb target slot for slot -- one transaction runner per
@@ -128,9 +132,11 @@
     X(gc_dequeue,                      true,  true,  true,  true)      \
     X(gc_count,                        true,  true,  true,  true)      \
     X(gc_peek_batch,                   true,  true,  true,  true)      \
-    X(prealloc_pool_insert,            false, true,  false, false)     \
-    X(prealloc_pool_delete,            false, true,  false, false)     \
-    X(prealloc_pool_scan,              false, true,  false, false)     \
+    X(prealloc_pool_insert,            true,  true,  false, false)     \
+    X(prealloc_pool_delete,            true,  true,  false, false)     \
+    X(prealloc_pool_scan,              true,  true,  false, false)     \
+    X(prealloc_pool_reclaim,           true,  true,  false, false)     \
+    X(ns_fileids_exist,                true,  true,  false, false)     \
     X(shard_fileid_get,                true,  false, true,  true)      \
     X(shard_fileid_put,                true,  false, true,  true)      \
     X(shard_fileid_del,                true,  false, true,  true)      \

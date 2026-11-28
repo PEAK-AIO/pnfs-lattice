@@ -2848,6 +2848,44 @@ static enum mds_status catalogue_rondb_prealloc_pool_scan(
 	return (rc == 0) ? MDS_OK : MDS_ERR_IO;
 }
 
+/* The GC sequence number is allocated first; if the reclaim transaction
+ * then finds the pool row gone, that number is simply never used. */
+static enum mds_status catalogue_rondb_prealloc_pool_reclaim(
+	struct mds_catalogue *cat, uint64_t fileid, uint32_t ds_id,
+	const uint8_t *nfs_fh, uint32_t fh_len, uint32_t sweep_hint)
+{
+	void *h = rondb_handle(cat);
+	uint64_t seq = 0;
+	int rc;
+
+	if (h == NULL) {
+		return MDS_ERR_INVAL;
+	}
+	if (rondb_shim_gc_seq_alloc(h, &seq) != 0) {
+		return MDS_ERR_IO;
+	}
+	rc = rondb_shim_prealloc_pool_reclaim(h, seq, fileid, ds_id, nfs_fh,
+					      fh_len, rondb_self_mds_id(cat),
+					      sweep_hint);
+	if (rc == 1) {
+		return MDS_ERR_NOTFOUND;
+	}
+	return (rc == 0) ? MDS_OK : MDS_ERR_IO;
+}
+
+static enum mds_status catalogue_rondb_ns_fileids_exist(
+	struct mds_catalogue *cat, const uint64_t *fileids, uint32_t count,
+	uint8_t *exists_out)
+{
+	void *h = rondb_handle(cat);
+
+	if (h == NULL) {
+		return MDS_ERR_INVAL;
+	}
+	return (rondb_shim_inodes_exist(h, fileids, count, exists_out) == 0)
+		? MDS_OK : MDS_ERR_IO;
+}
+
 /* -----------------------------------------------------------------------
  * Phase 8A C wrappers -- Inline data via xattr table
  *
@@ -4510,6 +4548,8 @@ static const struct mds_authority_ops rondb_authority_ops = {
 	.prealloc_pool_insert = catalogue_rondb_prealloc_pool_insert,
 	.prealloc_pool_delete = catalogue_rondb_prealloc_pool_delete,
 	.prealloc_pool_scan   = catalogue_rondb_prealloc_pool_scan,
+	.prealloc_pool_reclaim = catalogue_rondb_prealloc_pool_reclaim,
+	.ns_fileids_exist     = catalogue_rondb_ns_fileids_exist,
 	.backend_client_stats = catalogue_rondb_backend_client_stats,
 };
 
@@ -4607,6 +4647,8 @@ static const struct mds_authority_ops rondb_locked_authority_ops = {
 	.prealloc_pool_insert = catalogue_rondb_prealloc_pool_insert,
 	.prealloc_pool_delete = catalogue_rondb_prealloc_pool_delete,
 	.prealloc_pool_scan   = catalogue_rondb_prealloc_pool_scan,
+	.prealloc_pool_reclaim = catalogue_rondb_prealloc_pool_reclaim,
+	.ns_fileids_exist     = catalogue_rondb_ns_fileids_exist,
 	.backend_client_stats = catalogue_rondb_backend_client_stats,
 	.ns_parent_touch         = rondb_auth_ns_parent_touch,
 	.remove_pending_enqueue    = catalogue_rondb_remove_pending_enqueue,

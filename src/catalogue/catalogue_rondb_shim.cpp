@@ -10494,6 +10494,44 @@ static int rondb_shim_gc_seq_alloc_unbatched(void *handle, uint64_t *seq_out)
     return 0;
 }
 
+/* Encode an NFS file handle for a VARBINARY column with a 1-byte length
+ * prefix; an empty handle becomes a zero-length value.  Returns 0 or -1. */
+static int rondb_encode_fh_column(const uint8_t *nfs_fh, uint32_t fh_len,
+                                  uint8_t *encoded, uint32_t encoded_cap,
+                                  uint32_t *encoded_len)
+{
+    if (fh_len > MDS_NFS_FH_MAX || (fh_len > 0U && nfs_fh == nullptr)) {
+        return -1;
+    }
+    return rondb_encode_varbinary_value(nfs_fh, fh_len, 1U, encoded,
+                                        encoded_cap, encoded_len);
+}
+
+/* Define @op as the insert of one mds_gc_queue row.  Shared by
+ * gc_enqueue and the atomic pre-creation reclaim so both write the same
+ * row format. */
+static void rondb_fill_gc_row(NdbOperation *op,
+                              const NdbDictionary::Table *tbl,
+                              uint64_t gc_seq, uint64_t fileid,
+                              uint32_t ds_id, const uint8_t *fh_enc,
+                              uint32_t fh_enc_len, uint32_t fh_len,
+                              uint32_t owner_mds_id, uint32_t sweep_hint)
+{
+    op->insertTuple();
+    (void)rondb_set_value_u64(op, RONDB_GC_COL_SEQ, gc_seq);
+    (void)rondb_set_value_u64(op, RONDB_GC_COL_FILEID, fileid);
+    op->setValue(RONDB_GC_COL_DS_ID, static_cast<Uint32>(ds_id));
+    op->setValue(RONDB_GC_COL_NFS_FH_LEN, static_cast<Uint32>(fh_len));
+    op->setValue(RONDB_GC_COL_NFS_FH,
+                 reinterpret_cast<const char *>(fh_enc), fh_enc_len);
+    op->setValue(RONDB_GC_COL_OWNER_MDS, static_cast<Uint32>(owner_mds_id));
+    /* Column-guarded (online ALTER may have failed): a row without the
+     * hint reads back NULL and takes the legacy dense sweep. */
+    if (tbl->getColumn(RONDB_GC_COL_SWEEP_HINT) != nullptr) {
+        op->setValue(RONDB_GC_COL_SWEEP_HINT, static_cast<Uint32>(sweep_hint));
+    }
+}
+
 int rondb_shim_gc_enqueue(void *handle, uint64_t gc_seq,
                           uint64_t fileid, uint32_t ds_id,
                           const uint8_t *nfs_fh, uint32_t fh_len,
@@ -10509,19 +10547,10 @@ int rondb_shim_gc_enqueue(void *handle, uint64_t gc_seq,
     uint8_t fh_enc[MDS_NFS_FH_MAX + 2];
     uint32_t fh_enc_len = 0;
 
-    if (state == nullptr || (fh_len > 0 && nfs_fh == nullptr) ||
-        fh_len > MDS_NFS_FH_MAX) {
+    if (state == nullptr ||
+        rondb_encode_fh_column(nfs_fh, fh_len, fh_enc, sizeof(fh_enc),
+                               &fh_enc_len) != 0) {
         return -1;
-    }
-    if (fh_len > 0) {
-        if (rondb_encode_varbinary_value(nfs_fh, fh_len, 1U,
-                                         fh_enc, sizeof(fh_enc),
-                                         &fh_enc_len) != 0) {
-            return -1;
-        }
-    } else {
-        fh_enc[0] = 0;
-        fh_enc_len = 1;
     }
 
     dict = rondb_get_dictionary(state);
@@ -10541,19 +10570,8 @@ int rondb_shim_gc_enqueue(void *handle, uint64_t gc_seq,
         rondb_get_ndb(state)->closeTransaction(tx);
         return rondb_report_error(err, "gc_enqueue insertOp");
     }
-    op->insertTuple();
-    (void)rondb_set_value_u64(op, RONDB_GC_COL_SEQ, gc_seq);
-    (void)rondb_set_value_u64(op, RONDB_GC_COL_FILEID, fileid);
-    op->setValue(RONDB_GC_COL_DS_ID, (Uint32)ds_id);
-    op->setValue(RONDB_GC_COL_NFS_FH_LEN, (Uint32)fh_len);
-    op->setValue(RONDB_GC_COL_NFS_FH,
-                 (const char *)fh_enc, fh_enc_len);
-    op->setValue(RONDB_GC_COL_OWNER_MDS, (Uint32)owner_mds_id);
-    /* Column-guarded (online ALTER may have failed): a row without the
-     * hint reads back NULL and takes the legacy dense sweep. */
-    if (tbl->getColumn(RONDB_GC_COL_SWEEP_HINT) != nullptr) {
-        op->setValue(RONDB_GC_COL_SWEEP_HINT, (Uint32)sweep_hint);
-    }
+    rondb_fill_gc_row(op, tbl, gc_seq, fileid, ds_id, fh_enc, fh_enc_len,
+                      fh_len, owner_mds_id, sweep_hint);
 
     if (tx->execute(NdbTransaction::Commit) == -1) {
         err = tx->getNdbError();
@@ -11241,6 +11259,148 @@ int rondb_shim_prealloc_pool_scan(void *handle, uint32_t owner_mds_id,
         std::memcpy(out, rows.data(), rows.size() * sizeof(*out));
         *rows_out = out;
         *n_out = (uint32_t)rows.size();
+    }
+    return 0;
+}
+
+/*
+ * Reclaim one pre-created slot in ONE transaction: insert the GC row that
+ * will unlink its DS file and delete its mds_prealloc_pool row.  The
+ * delete keeps the default abort-on-error, so a missing row (626: the
+ * slot was consumed by a CREATE or already reclaimed) aborts the whole
+ * transaction and the GC row is never written.  The pool row and the GC
+ * record therefore never both exist, and a slot that is still owned can
+ * never have its file reclaimed.
+ */
+int rondb_shim_prealloc_pool_reclaim(void *handle, uint64_t gc_seq,
+                                     uint64_t fileid, uint32_t ds_id,
+                                     const uint8_t *nfs_fh, uint32_t fh_len,
+                                     uint32_t owner_mds_id,
+                                     uint32_t sweep_hint)
+{
+    rondb_shim_handle *state = rondb_checked_handle(handle, nullptr);
+    NdbDictionary::Dictionary *dict;
+    const NdbDictionary::Table *gc_tbl;
+    const NdbDictionary::Table *pp_tbl;
+    NdbTransaction *tx;
+    NdbOperation *gc_op;
+    NdbOperation *pp_op;
+    NdbError err;
+    uint8_t fh_enc[MDS_NFS_FH_MAX + 2];
+    uint32_t fh_enc_len = 0;
+
+    if (state == nullptr ||
+        rondb_encode_fh_column(nfs_fh, fh_len, fh_enc, sizeof(fh_enc),
+                               &fh_enc_len) != 0) {
+        return -1;
+    }
+    dict = rondb_get_dictionary(state);
+    if (dict == nullptr) { return -1; }
+    gc_tbl = dict->getTable(RONDB_TBL_GC_QUEUE);
+    pp_tbl = dict->getTable(RONDB_TBL_PREALLOC_POOL);
+    if (gc_tbl == nullptr || pp_tbl == nullptr) { return -1; }
+
+    tx = rondb_get_ndb(state)->startTransaction();
+    if (tx == nullptr) {
+        return rondb_report_error(rondb_get_ndb(state)->getNdbError(),
+                                  "prealloc_pool_reclaim startTx");
+    }
+    gc_op = tx->getNdbOperation(gc_tbl);
+    pp_op = (gc_op != nullptr) ? tx->getNdbOperation(pp_tbl) : nullptr;
+    if (gc_op == nullptr || pp_op == nullptr) {
+        err = tx->getNdbError();
+        rondb_get_ndb(state)->closeTransaction(tx);
+        return rondb_report_error(err, "prealloc_pool_reclaim getOp");
+    }
+    rondb_fill_gc_row(gc_op, gc_tbl, gc_seq, fileid, ds_id, fh_enc,
+                      fh_enc_len, fh_len, owner_mds_id, sweep_hint);
+    pp_op->deleteTuple();
+    (void)rondb_equal_u64(pp_op, RONDB_PP_COL_FILEID, fileid);
+
+    if (tx->execute(NdbTransaction::Commit) == -1) {
+        err = tx->getNdbError();
+        rondb_get_ndb(state)->closeTransaction(tx);
+        if (err.code == 626) {
+            return 1;   /* row already gone: nothing was written */
+        }
+        return rondb_report_error(err, "prealloc_pool_reclaim commit");
+    }
+    rondb_get_ndb(state)->closeTransaction(tx);
+    return 0;
+}
+
+/* Primary-key reads queued on one transaction by rondb_shim_inodes_exist. */
+static constexpr uint32_t RONDB_INODES_EXIST_BATCH = 256U;
+
+/*
+ * exists_out[i] = 1 when an mds_inodes row exists for fileids[i], else 0.
+ * Reads are queued RONDB_INODES_EXIST_BATCH at a time on one transaction
+ * and resolved by a single execute(Commit, AO_IgnoreError), so a missing
+ * row (626) marks only its own entry; ceil(count / batch) round trips.
+ */
+int rondb_shim_inodes_exist(void *handle, const uint64_t *fileids,
+                            uint32_t count, uint8_t *exists_out)
+{
+    rondb_shim_handle *state = rondb_checked_handle(handle, nullptr);
+    NdbDictionary::Dictionary *dict;
+    const NdbDictionary::Table *tbl;
+
+    if (state == nullptr ||
+        (count > 0U && (fileids == nullptr || exists_out == nullptr))) {
+        return -1;
+    }
+    if (count == 0U) {
+        return 0;
+    }
+    dict = rondb_get_dictionary(state);
+    if (dict == nullptr) { return -1; }
+    tbl = dict->getTable(RONDB_TBL_INODES);
+    if (tbl == nullptr) { return -1; }
+
+    for (uint32_t base = 0; base < count; base += RONDB_INODES_EXIST_BATCH) {
+        uint32_t batch = (count - base < RONDB_INODES_EXIST_BATCH)
+                         ? count - base : RONDB_INODES_EXIST_BATCH;
+        std::vector<NdbOperation *> ops(batch, nullptr);
+        NdbTransaction *tx = rondb_get_ndb(state)->startTransaction();
+        NdbError err;
+
+        if (tx == nullptr) {
+            return rondb_report_error(rondb_get_ndb(state)->getNdbError(),
+                                      "inodes_exist startTx");
+        }
+        for (uint32_t idx = 0; idx < batch; idx++) {
+            NdbOperation *op = tx->getNdbOperation(tbl);
+
+            if (op == nullptr ||
+                op->readTuple(NdbOperation::LM_CommittedRead) != 0 ||
+                rondb_equal_u64(op, RONDB_INO_COL_FILEID,
+                                fileids[base + idx]) != 0 ||
+                op->getValue(RONDB_INO_COL_FILEID, nullptr) == nullptr) {
+                err = (op != nullptr) ? op->getNdbError() : tx->getNdbError();
+                rondb_get_ndb(state)->closeTransaction(tx);
+                return rondb_report_error(err, "inodes_exist readOp");
+            }
+            ops[idx] = op;
+        }
+        if (tx->execute(NdbTransaction::Commit,
+                        NdbOperation::AO_IgnoreError) == -1) {
+            err = tx->getNdbError();
+            if (err.code != 626) {
+                rondb_get_ndb(state)->closeTransaction(tx);
+                return rondb_report_error(err, "inodes_exist exec");
+            }
+        }
+        for (uint32_t idx = 0; idx < batch; idx++) {
+            int code = ops[idx]->getNdbError().code;
+
+            if (code != 0 && code != 626) {
+                err = ops[idx]->getNdbError();
+                rondb_get_ndb(state)->closeTransaction(tx);
+                return rondb_report_error(err, "inodes_exist read");
+            }
+            exists_out[base + idx] = (code == 0) ? 1U : 0U;
+        }
+        rondb_get_ndb(state)->closeTransaction(tx);
     }
     return 0;
 }
