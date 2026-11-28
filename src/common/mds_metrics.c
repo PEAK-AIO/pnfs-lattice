@@ -464,11 +464,12 @@ int mds_metrics_prometheus_v2(const struct mds_metrics_snapshot *snap,
         "# TYPE pnfs_mds_prealloc_pops_fh_missing counter\n"
         "pnfs_mds_prealloc_pops_fh_missing %lu\n"
         "# HELP pnfs_mds_prealloc_refill_entries "
-            "Entries added by the prealloc refill thread.\n"
+            "Slots newly prepared by the refill workers "
+            "(recovered slots are not counted).\n"
         "# TYPE pnfs_mds_prealloc_refill_entries counter\n"
         "pnfs_mds_prealloc_refill_entries %lu\n"
         "# HELP pnfs_mds_prealloc_refill_batches "
-            "Prealloc refill batch invocations.\n"
+            "Refill rounds that prepared at least one slot.\n"
         "# TYPE pnfs_mds_prealloc_refill_batches counter\n"
         "pnfs_mds_prealloc_refill_batches %lu\n"
         "# HELP pnfs_mds_layoutget_sync_fallback "
@@ -508,6 +509,73 @@ int mds_metrics_prometheus_v2(const struct mds_metrics_snapshot *snap,
         (unsigned long)atomic_load(
             (_Atomic uint64_t *)&branch->gc_pending));
 
+    if (!advance_cursor(&base, extra, cap)) {
+        return -1;
+    }
+
+    /* Pre-creation pool state and DS file-handle capture outcomes. */
+    extra = snprintf(buf + base, cap - (size_t)base,
+        "# HELP pnfs_mds_prealloc_refill_failures "
+            "Refill attempts that prepared no slot.\n"
+        "# TYPE pnfs_mds_prealloc_refill_failures counter\n"
+        "pnfs_mds_prealloc_refill_failures %lu\n"
+        "# HELP pnfs_mds_prealloc_recovered_entries "
+            "Slots restored from the catalogue after a restart.\n"
+        "# TYPE pnfs_mds_prealloc_recovered_entries counter\n"
+        "pnfs_mds_prealloc_recovered_entries %lu\n"
+        "# HELP pnfs_mds_prealloc_discarded_entries "
+            "Slots reclaimed through a GC record.\n"
+        "# TYPE pnfs_mds_prealloc_discarded_entries counter\n"
+        "pnfs_mds_prealloc_discarded_entries %lu\n"
+        "# HELP pnfs_mds_prealloc_stale_rows "
+            "Pool rows found already consumed and deleted.\n"
+        "# TYPE pnfs_mds_prealloc_stale_rows counter\n"
+        "pnfs_mds_prealloc_stale_rows %lu\n"
+        "# HELP pnfs_mds_prealloc_pool_occupancy "
+            "Pre-created slots ready to hand out.\n"
+        "# TYPE pnfs_mds_prealloc_pool_occupancy gauge\n"
+        "pnfs_mds_prealloc_pool_occupancy %lu\n"
+        "# HELP pnfs_mds_prealloc_pool_capacity "
+            "Total pre-creation ring capacity.\n"
+        "# TYPE pnfs_mds_prealloc_pool_capacity gauge\n"
+        "pnfs_mds_prealloc_pool_capacity %lu\n"
+        "# HELP pnfs_mds_prealloc_parked_entries "
+            "Slots held back while their DS is unavailable or "
+            "unverified.\n"
+        "# TYPE pnfs_mds_prealloc_parked_entries gauge\n"
+        "pnfs_mds_prealloc_parked_entries %lu\n"
+        "# HELP pnfs_mds_ds_fh_capture_syscall "
+            "DS file handles captured with name_to_handle_at().\n"
+        "# TYPE pnfs_mds_ds_fh_capture_syscall counter\n"
+        "pnfs_mds_ds_fh_capture_syscall %lu\n"
+        "# HELP pnfs_mds_ds_fh_capture_rpc "
+            "DS file handles captured with the NFS3 RPC fallback.\n"
+        "# TYPE pnfs_mds_ds_fh_capture_rpc counter\n"
+        "pnfs_mds_ds_fh_capture_rpc %lu\n"
+        "# HELP pnfs_mds_ds_fh_capture_failed "
+            "DS file handle captures that failed on both paths.\n"
+        "# TYPE pnfs_mds_ds_fh_capture_failed counter\n"
+        "pnfs_mds_ds_fh_capture_failed %lu\n",
+        (unsigned long)atomic_load(
+            (_Atomic uint64_t *)&branch->prealloc_refill_failures),
+        (unsigned long)atomic_load(
+            (_Atomic uint64_t *)&branch->prealloc_recovered_entries),
+        (unsigned long)atomic_load(
+            (_Atomic uint64_t *)&branch->prealloc_discarded_entries),
+        (unsigned long)atomic_load(
+            (_Atomic uint64_t *)&branch->prealloc_stale_rows),
+        (unsigned long)atomic_load(
+            (_Atomic uint64_t *)&branch->prealloc_pool_occupancy),
+        (unsigned long)atomic_load(
+            (_Atomic uint64_t *)&branch->prealloc_pool_capacity),
+        (unsigned long)atomic_load(
+            (_Atomic uint64_t *)&branch->prealloc_parked_entries),
+        (unsigned long)atomic_load(
+            (_Atomic uint64_t *)&branch->ds_fh_capture_syscall),
+        (unsigned long)atomic_load(
+            (_Atomic uint64_t *)&branch->ds_fh_capture_rpc),
+        (unsigned long)atomic_load(
+            (_Atomic uint64_t *)&branch->ds_fh_capture_failed));
     if (!advance_cursor(&base, extra, cap)) {
         return -1;
     }

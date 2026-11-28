@@ -89,8 +89,36 @@ struct mds_branch_metrics {
     _Atomic uint64_t prealloc_pops_ok;        /**< Fast-path ring hit. */
     _Atomic uint64_t prealloc_pops_empty;     /**< Ring empty; slow-path fallback. */
     _Atomic uint64_t prealloc_pops_fh_missing;/**< Ring hit but FH not captured. */
-    _Atomic uint64_t prealloc_refill_entries; /**< Entries added by refill thread. */
-    _Atomic uint64_t prealloc_refill_batches; /**< Refill batch invocations. */
+    _Atomic uint64_t prealloc_refill_entries; /**< Slots newly prepared by the
+                                                  *  refill workers (recovered
+                                                  *  slots are not counted). */
+    _Atomic uint64_t prealloc_refill_batches; /**< Refill rounds that prepared
+                                                  *  at least one slot. */
+    _Atomic uint64_t prealloc_refill_failures;/**< Refill attempts that prepared
+                                                  *  no slot (no eligible DS,
+                                                  *  DS create, FH capture or
+                                                  *  catalogue failure). */
+    _Atomic uint64_t prealloc_recovered_entries; /**< Slots restored from the
+                                                     *  catalogue after a
+                                                     *  restart. */
+    _Atomic uint64_t prealloc_discarded_entries; /**< Slots reclaimed: GC record
+                                                     *  written and pool row
+                                                     *  deleted atomically. */
+    _Atomic uint64_t prealloc_stale_rows;     /**< Pool rows whose fileid was
+                                                  *  already an inode (consumed);
+                                                  *  row deleted, file kept. */
+    _Atomic uint64_t prealloc_pool_occupancy; /**< Gauge: slots ready to hand
+                                                  *  out. */
+    _Atomic uint64_t prealloc_pool_capacity;  /**< Gauge: total ring capacity. */
+    _Atomic uint64_t prealloc_parked_entries; /**< Gauge: slots held back while
+                                                  *  their DS is unavailable or
+                                                  *  not yet verified. */
+    _Atomic uint64_t ds_fh_capture_syscall;   /**< DS FHs captured with
+                                                  *  name_to_handle_at(). */
+    _Atomic uint64_t ds_fh_capture_rpc;       /**< DS FHs captured with the NFS3
+                                                  *  RPC fallback. */
+    _Atomic uint64_t ds_fh_capture_failed;    /**< DS FH captures that failed on
+                                                  *  both paths. */
     _Atomic uint64_t gc_pending;              /**< GC-queue rows owned by this
                                                   *  MDS still awaiting DS
                                                   *  unlink (gauge; refreshed by
