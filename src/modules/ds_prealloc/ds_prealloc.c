@@ -40,22 +40,36 @@
  *   usable are parked: kept, never handed out.  When the DS is ONLINE
  *   again, a worker looks up the file handle of one parked slot on the
  *   DS: if it still matches, the parked slots go back into the rings; if
- *   not, they are reclaimed.  A DS whose address or export changes is
- *   treated the same way.
+ *   not, they are dropped (see Persistence).  A DS whose address or
+ *   export changes is treated the same way.
+ *
+ * Generations:
+ *   Each DS has a generation, bumped whenever it stops being usable or
+ *   changes address or export, and each slot records the generation
+ *   under which its file is known to be on the DS's current storage
+ *   (made then, or confirmed by a check since).  Only a slot of its DS's
+ *   current generation is handed out, put into a ring or reclaimed
+ *   through the GC; any other slot -- one that was in flight while its
+ *   DS changed, say -- is parked or dropped.
  *
  * Persistence:
  *   Every produced slot is written to the catalogue mds_prealloc_pool
  *   table; its row is deleted when the slot is handed out (by pop() or in
  *   the caller's create transaction, see ds_prealloc_pop_ex()).  A slot
- *   that is never handed out is destroyed only by
- *   mds_cat_prealloc_pool_reclaim(), which inserts the GC record and
- *   deletes the pool row in one transaction, and only while its DS is
- *   online.  A crash therefore leaves either the row or the GC record of
- *   such a slot, never both and never neither.  At init the rows of this
- *   MDS are scanned, rows whose fileid is already an inode (consumed) are
- *   deleted without touching their DS file, and the rest are parked until
- *   their DS has been verified: catalogue reads only, no DS I/O at start.
- *   Backends without the pool ops run with in-memory rings only.
+ *   that is never handed out and whose file is known to be on its DS's
+ *   current storage is destroyed only by mds_cat_prealloc_pool_reclaim(),
+ *   which inserts the GC record and deletes the pool row in one
+ *   transaction, and only while its DS is usable.  A crash therefore
+ *   leaves either the row or the GC record of such a slot, never both
+ *   and never neither.  Any other unused slot is dropped: only its pool
+ *   row is deleted and its file, if any, is left alone.  The GC unlinks
+ *   by name on whatever storage the DS id points to when it runs, and a
+ *   replaced or re-addressed DS may hold an unrelated file under that
+ *   name.  At init the rows of this MDS are scanned, rows whose fileid is
+ *   already an inode (consumed) are deleted without touching their DS
+ *   file, and the rest are parked until their DS has been verified:
+ *   catalogue reads only, no DS I/O at start.  Backends without the pool
+ *   ops run with in-memory rings only.
  *
  * Locking (always taken in this order, never the reverse):
  *   refresh_lock -> ring->lock -> ds_lock
@@ -109,10 +123,15 @@
 #define DS_PREALLOC_MAX_EVENTS           16U
 /* Most slots a parked or reclaim list holds (far above any pool size). */
 #define DS_PREALLOC_VEC_MAX              (1U << 22)
+/* Slot generation: its file is not known to be on its DS's storage. */
+#define DS_PREALLOC_GEN_UNKNOWN          UINT32_MAX
 
 struct prealloc_slot {
     uint64_t                fileid;
     uint32_t                stripe_unit;
+    /* Generation of its DS (ds_track.gen) under which its file is known
+     * to be on the DS's current storage, or DS_PREALLOC_GEN_UNKNOWN. */
+    uint32_t                gen;
     bool                    has_row;   /* its mds_prealloc_pool row exists */
     struct mds_ds_map_entry entry;     /* ds_id + nfs_fh(_len) */
 };
@@ -152,9 +171,11 @@ struct ds_track {
                                      * into the rings: no new slots on it
                                      * until they are all in */
     int32_t            elig_idx;    /* index among this MDS's DSes, -1 */
-    uint32_t           gen;         /* bumped when verification is
-                                     * invalidated; a check started under
-                                     * an older gen is ignored */
+    uint32_t           gen;         /* generation: bumped whenever the DS
+                                     * stops being usable or moves; a
+                                     * check started under an older gen
+                                     * is ignored, and only slots of this
+                                     * gen are used (see Generations) */
     uint64_t           invalid_epoch; /* epoch at which it was last
                                        * invalidated: it is verified only
                                        * once every ring has synced to it
@@ -231,7 +252,8 @@ struct ds_prealloc_ctx {
 
     _Atomic uint64_t            epoch;         /* bumped on DS changes */
     _Atomic uint64_t            kick;          /* bumped to wake workers */
-    _Atomic uint8_t            *usable;        /* [DS_PREALLOC_DS_ID_LIMIT] */
+    /* [DS_PREALLOC_DS_ID_LIMIT]: gen + 1 while the DS is usable, else 0 */
+    _Atomic uint32_t           *usable;
 
     bool                        snap_read;     /* refresh_lock */
     bool                        monitor_ready; /* lock + cond initialised */
@@ -378,30 +400,6 @@ static bool slot_vec_push(struct slot_vec *vec,
     return true;
 }
 
-/*
- * Move every slot of @ds_id from @src to the end of @dst, keeping the
- * order of both.  A slot @dst has no room for stays in @src.  Returns the
- * number of slots moved.
- */
-static uint32_t slot_vec_move_ds(struct slot_vec *src, struct slot_vec *dst,
-                                 uint32_t ds_id)
-{
-    uint32_t kept = 0;
-    uint32_t moved = 0;
-
-    for (uint32_t i = 0; i < src->count; i++) {
-        struct prealloc_slot slot = src->items[i];
-
-        if (slot.entry.ds_id == ds_id && slot_vec_push(dst, &slot)) {
-            moved++;
-            continue;
-        }
-        src->items[kept++] = slot;
-    }
-    src->count = kept;
-    return moved;
-}
-
 static void slot_vec_free(struct slot_vec *vec)
 {
     free(vec->items);
@@ -493,21 +491,30 @@ static bool track_usable(const struct ds_track *trk)
 }
 
 /*
- * Publish whether @trk is usable to the lock-free flag pop() reads.
- * Returns +1 when it became usable, -1 when it stopped being usable,
- * 0 when nothing changed.
+ * Publish whether @trk is usable, and under which generation, to the
+ * lock-free word pop() reads.  Returns +1 when it became usable, -1 when
+ * it stopped being usable, 0 when neither.
  */
 static int track_publish(struct ds_prealloc_ctx *ctx,
                          const struct ds_track *trk)
 {
-    uint8_t now = track_usable(trk) ? 1U : 0U;
-    uint8_t before = atomic_exchange_explicit(&ctx->usable[trk->ds_id], now,
-                                              memory_order_acq_rel);
+    /* gen is never DS_PREALLOC_GEN_UNKNOWN, so gen + 1 is never 0. */
+    uint32_t now = track_usable(trk) ? trk->gen + 1U : 0U;
+    uint32_t before = atomic_exchange_explicit(&ctx->usable[trk->ds_id],
+                                               now, memory_order_acq_rel);
 
-    if (before == now) {
+    if ((before != 0U) == (now != 0U)) {
         return 0;
     }
     return (now != 0U) ? 1 : -1;
+}
+
+/* Start a new generation of @trk: none of its slots is known to be on its
+ * storage any more.  ds_lock held. */
+static void track_new_gen(struct ds_track *trk)
+{
+    trk->gen = (trk->gen + 1U == DS_PREALLOC_GEN_UNKNOWN) ? 0U
+                                                          : trk->gen + 1U;
 }
 
 /*
@@ -528,13 +535,18 @@ static bool rings_synced_to(struct ds_prealloc_ctx *ctx, uint64_t epoch)
     return true;
 }
 
-/* Is @slot's DS usable right now?  Lock-free; safe from any thread. */
+/*
+ * May @slot be handed out or put into a ring now: is its DS usable and
+ * the slot of the DS's current generation?  Lock-free; safe from any
+ * thread.
+ */
 static bool slot_ds_usable(struct ds_prealloc_ctx *ctx,
                            const struct prealloc_slot *slot)
 {
     return slot->entry.ds_id < DS_PREALLOC_DS_ID_LIMIT &&
+           slot->gen != DS_PREALLOC_GEN_UNKNOWN &&
            atomic_load_explicit(&ctx->usable[slot->entry.ds_id],
-                                memory_order_acquire) != 0U;
+                                memory_order_acquire) == slot->gen + 1U;
 }
 
 /* Does ring @r produce on the owned DS with index @q (-1: not owned)? */
@@ -592,14 +604,48 @@ static bool park_slot_locked(struct ds_prealloc_ctx *ctx,
     return true;
 }
 
-/* Move every parked slot of @trk to @dst; returns how many moved. */
+/*
+ * Move the parked slots of @trk to @dst, stamped with generation @stamp.
+ * With @current_only, only those of the DS's current generation go to
+ * @dst; the others go to the reclaim list stamped unknown, so that only
+ * their pool rows are deleted, and are counted in *stale.  A slot a list
+ * has no room for stays parked.  Returns how many went to @dst.  ds_lock
+ * held.
+ */
 static uint32_t parked_take(struct ds_prealloc_ctx *ctx,
-                            struct ds_track *trk, struct slot_vec *dst)
+                            struct ds_track *trk, struct slot_vec *dst,
+                            uint32_t stamp, bool current_only,
+                            uint32_t *stale)
 {
-    uint32_t moved = slot_vec_move_ds(&ctx->parked, dst, trk->ds_id);
+    uint32_t kept = 0;
+    uint32_t moved = 0;
+    uint32_t dropped = 0;
 
-    trk->parked = (moved <= trk->parked) ? (trk->parked - moved) : 0U;
-    mfetch_sub(&g_branch_metrics.prealloc_parked_entries, moved);
+    for (uint32_t i = 0; i < ctx->parked.count; i++) {
+        struct prealloc_slot slot = ctx->parked.items[i];
+        bool ours = (slot.entry.ds_id == trk->ds_id);
+
+        if (ours && current_only && slot.gen != trk->gen) {
+            slot.gen = DS_PREALLOC_GEN_UNKNOWN;
+            if (slot_vec_push(&ctx->reclaim, &slot)) {
+                dropped++;
+                continue;
+            }
+        } else if (ours) {
+            slot.gen = stamp;
+            if (slot_vec_push(dst, &slot)) {
+                moved++;
+                continue;
+            }
+        }
+        /* kept <= i: this never overwrites a slot not yet read. */
+        ctx->parked.items[kept++] = ctx->parked.items[i];
+    }
+    ctx->parked.count = kept;
+    trk->parked = (moved + dropped <= trk->parked)
+                      ? (trk->parked - moved - dropped) : 0U;
+    mfetch_sub(&g_branch_metrics.prealloc_parked_entries, moved + dropped);
+    *stale = dropped;
     return moved;
 }
 
@@ -775,7 +821,7 @@ static bool track_update(struct ds_prealloc_ctx *ctx, struct ds_track *trk,
 
     if ((trk->online && !online) || moved) {
         trk->verified = false;
-        trk->gen++;
+        track_new_gen(trk);
         trk->invalid_epoch = next_epoch;
     }
     if (moved) {
@@ -995,22 +1041,43 @@ static void log_dropped(uint32_t dropped)
     }
 }
 
-/* Append a ready slot; false when the ring is full.  No lock held. */
-static bool ring_push(struct prealloc_ring *ring,
-                      const struct prealloc_slot *slot)
+/* What became of a slot offered to a ring. */
+enum push_result {
+    PUSH_DONE,      /* it is in the ring */
+    PUSH_FULL,      /* the ring has no room: nothing changed */
+    PUSH_PARKED,    /* its DS is not usable under its generation: parked */
+    PUSH_LOST       /* ... and it could not be parked: forgotten in memory,
+                     * its pool row is kept for the next start */
+};
+
+/*
+ * Offer a ready slot to @ring.  It goes in only while its DS is usable
+ * and the slot is of the DS's current generation; otherwise it is parked.
+ * The check and the push are made under ring->lock and ds_lock, so they
+ * are atomic with respect to DS state changes (which take ds_lock): a
+ * slot that went in before its DS changed is parked by the ring's next
+ * sync or purge.  No lock held.
+ */
+static enum push_result ring_push_checked(struct prealloc_ring *ring,
+                                          const struct prealloc_slot *slot)
 {
-    bool pushed = false;
+    struct ds_prealloc_ctx *ctx = ring->ctx;
+    enum push_result res = PUSH_FULL;
 
     pthread_mutex_lock(&ring->lock);
-    if (ring->count < ring->cap) {
+    pthread_mutex_lock(&ctx->ds_lock);
+    if (!slot_ds_usable(ctx, slot)) {
+        res = park_slot_locked(ctx, slot) ? PUSH_PARKED : PUSH_LOST;
+    } else if (ring->count < ring->cap) {
         ring->slots[ring->tail] = *slot;
         ring->tail = (ring->tail + 1U) % ring->cap;
         ring->count++;
         mfetch_add(&g_branch_metrics.prealloc_pool_occupancy, 1);
-        pushed = true;
+        res = PUSH_DONE;
     }
+    pthread_mutex_unlock(&ctx->ds_lock);
     pthread_mutex_unlock(&ring->lock);
-    return pushed;
+    return res;
 }
 
 /*
@@ -1178,25 +1245,34 @@ static void ring_sync(struct prealloc_ring *ring)
 /*
  * Put a slot into a ring with room: @span's rings first (starting at an
  * offset given by @spread, so a batch is spread over them), then any
- * ring.  Returns false when every ring is full.  No lock held.
+ * ring.  Returns PUSH_FULL when every ring is full; see
+ * ring_push_checked() for the other results.  No lock held.
  */
-static bool place_slot(struct ds_prealloc_ctx *ctx,
-                       const struct ring_span *span, uint32_t spread,
-                       const struct prealloc_slot *slot)
+static enum push_result place_slot(struct ds_prealloc_ctx *ctx,
+                                   const struct ring_span *span,
+                                   uint32_t spread,
+                                   const struct prealloc_slot *slot)
 {
+    enum push_result res;
+
     for (uint32_t k = 0; k < span->count; k++) {
         uint32_t r = span->first + ((spread + k) % span->count) * span->step;
 
-        if (r < ctx->ring_count && ring_push(&ctx->rings[r], slot)) {
-            return true;
+        if (r < ctx->ring_count) {
+            res = ring_push_checked(&ctx->rings[r], slot);
+            if (res != PUSH_FULL) {
+                return res;
+            }
         }
     }
     for (uint32_t k = 0; k < ctx->ring_count; k++) {
-        if (ring_push(&ctx->rings[(spread + k) % ctx->ring_count], slot)) {
-            return true;
+        res = ring_push_checked(&ctx->rings[(spread + k) % ctx->ring_count],
+                                slot);
+        if (res != PUSH_FULL) {
+            return res;
         }
     }
-    return false;
+    return PUSH_FULL;
 }
 
 /* -----------------------------------------------------------------------
@@ -1224,26 +1300,32 @@ static void reclaim_queue(struct ds_prealloc_ctx *ctx,
  * Put verified slots back into the rings: the rings that serve their DS
  * first, then any ring with room (a slot stays usable on any online DS,
  * e.g. after the ownership split changed).  Slots that find no room are
- * queued for reclaim.  No lock held.
+ * queued for reclaim; slots whose DS changed again meanwhile are parked.
+ * No lock held.
  */
 static void slots_return(struct ds_prealloc_ctx *ctx,
                          const struct slot_vec *vec,
                          const struct ring_span *span)
 {
     uint32_t overflow = 0;
+    uint32_t lost = 0;
 
     for (uint32_t i = 0; i < vec->count; i++) {
-        if (place_slot(ctx, span, i, &vec->items[i])) {
-            continue;
+        enum push_result res = place_slot(ctx, span, i, &vec->items[i]);
+
+        if (res == PUSH_FULL) {
+            overflow++;
+            reclaim_queue(ctx, &vec->items[i]);
+        } else if (res == PUSH_LOST) {
+            lost++;
         }
-        overflow++;
-        reclaim_queue(ctx, &vec->items[i]);
     }
     if (overflow > 0U) {
         MDS_LOG_INFO(LOG_COMP_MDS,
             "ds_prealloc: pool full: %u returned slots queued for reclaim",
             (unsigned)overflow);
     }
+    log_dropped(lost);
 }
 
 /*
@@ -1284,52 +1366,89 @@ static bool slot_reclaim(struct ds_prealloc_ctx *ctx,
 }
 
 /*
- * Reclaim up to DS_PREALLOC_RECLAIM_BATCH queued slots whose DS is online
- * and registered -- GC records never target a dead DS.  Slots that hit a
- * catalogue error are queued again and retried after a tick.  No lock
- * held.
+ * Forget a slot whose file cannot safely be reclaimed: delete only its
+ * pool row -- the slot was never handed out, so no inode uses its fileid
+ * -- and leave its DS file, if any, alone.  Returns false when it must be
+ * retried later.
  */
-static void reclaim_some(struct ds_prealloc_ctx *ctx)
+static bool slot_drop_row(struct ds_prealloc_ctx *ctx,
+                          const struct prealloc_slot *slot)
 {
-    struct prealloc_slot batch[DS_PREALLOC_RECLAIM_BATCH];
-    struct timespec now;
-    bool have_now = mono_now(&now);
+    enum mds_status st;
+
+    if (!slot->has_row) {
+        return true;
+    }
+    st = mds_cat_prealloc_pool_delete((struct mds_catalogue *)ctx->cat,
+                                      slot->fileid);
+    return st == MDS_OK || st == MDS_ERR_NOTFOUND ||
+           st == MDS_ERR_NOSUPPORT;
+}
+
+/* How a queued slot is disposed of. */
+enum reclaim_kind {
+    RECLAIM_WAIT,   /* its DS is not usable yet: keep it queued */
+    RECLAIM_GC,     /* its file is on its DS's current storage: GC it */
+    RECLAIM_ROW     /* its file is not known to be there: drop the row */
+};
+
+/*
+ * Only a slot whose file is known to be on its DS's current storage (a
+ * slot of the DS's current generation, DS usable) is reclaimed through
+ * the GC, which unlinks by name on whatever storage the DS id points to
+ * when it runs.  Any other slot only loses its pool row.  ds_lock held.
+ */
+static enum reclaim_kind reclaim_kind_locked(struct ds_prealloc_ctx *ctx,
+                                             const struct prealloc_slot *slot)
+{
+    const struct ds_track *trk = track_find(ctx, slot->entry.ds_id);
+
+    if (slot->gen == DS_PREALLOC_GEN_UNKNOWN || trk == NULL ||
+        slot->gen != trk->gen) {
+        return RECLAIM_ROW;
+    }
+    return track_usable(trk) ? RECLAIM_GC : RECLAIM_WAIT;
+}
+
+/*
+ * Move up to DS_PREALLOC_RECLAIM_BATCH queued slots that can be disposed
+ * of now into @batch, each with how (@kind); the rest stay queued.
+ * Returns how many were taken.  ds_lock held.
+ */
+static uint32_t reclaim_take_locked(struct ds_prealloc_ctx *ctx,
+                                    struct prealloc_slot *batch,
+                                    enum reclaim_kind *kind)
+{
     uint32_t taken = 0;
     uint32_t kept = 0;
-    uint32_t retry = 0;
-    uint32_t lost = 0;
 
-    pthread_mutex_lock(&ctx->ds_lock);
-    if (ctx->reclaim.count == 0U ||
-        (have_now && ts_before(&now, &ctx->reclaim_retry_at))) {
-        pthread_mutex_unlock(&ctx->ds_lock);
-        return;
-    }
     for (uint32_t i = 0; i < ctx->reclaim.count; i++) {
         struct prealloc_slot slot = ctx->reclaim.items[i];
-        const struct ds_track *trk = track_find(ctx, slot.entry.ds_id);
+        enum reclaim_kind how = reclaim_kind_locked(ctx, &slot);
 
-        if (taken < DS_PREALLOC_RECLAIM_BATCH && trk != NULL &&
-            trk->registered && trk->online) {
+        if (taken < DS_PREALLOC_RECLAIM_BATCH && how != RECLAIM_WAIT) {
+            kind[taken] = how;
             batch[taken++] = slot;
         } else {
             ctx->reclaim.items[kept++] = slot;
         }
     }
     ctx->reclaim.count = kept;
-    pthread_mutex_unlock(&ctx->ds_lock);
+    return taken;
+}
 
-    for (uint32_t i = 0; i < taken; i++) {
-        if (!slot_reclaim(ctx, &batch[i])) {
-            batch[retry++] = batch[i];    /* retry <= i */
-        }
-    }
-    if (retry == 0U) {
-        return;
-    }
-    have_now = mono_now(&now);
+/* Queue again the @count slots of @batch that hit a catalogue error; they
+ * are retried after a tick.  No lock held. */
+static void reclaim_requeue(struct ds_prealloc_ctx *ctx,
+                            const struct prealloc_slot *batch,
+                            uint32_t count)
+{
+    struct timespec now;
+    bool have_now = mono_now(&now);
+    uint32_t lost = 0;
+
     pthread_mutex_lock(&ctx->ds_lock);
-    for (uint32_t i = 0; i < retry; i++) {
+    for (uint32_t i = 0; i < count; i++) {
         if (!slot_vec_push(&ctx->reclaim, &batch[i])) {
             lost++;
         }
@@ -1339,8 +1458,55 @@ static void reclaim_some(struct ds_prealloc_ctx *ctx)
     pthread_mutex_unlock(&ctx->ds_lock);
     MDS_LOG_WARN(LOG_COMP_MDS,
         "ds_prealloc: %u slots could not be reclaimed (catalogue error); "
-        "retrying in 1 s", (unsigned)retry);
+        "retrying in 1 s", (unsigned)count);
     log_dropped(lost);
+}
+
+/*
+ * Dispose of up to DS_PREALLOC_RECLAIM_BATCH queued slots: reclaim through
+ * the GC those whose file is on their DS's current storage (DS usable, so
+ * GC records never target a dead DS), drop the pool row of those whose
+ * file is not known to be there, and keep the rest queued.  Slots that
+ * hit a catalogue error are queued again and retried after a tick.  No
+ * lock held.
+ */
+static void reclaim_some(struct ds_prealloc_ctx *ctx)
+{
+    struct prealloc_slot batch[DS_PREALLOC_RECLAIM_BATCH];
+    enum reclaim_kind kind[DS_PREALLOC_RECLAIM_BATCH];
+    struct timespec now;
+    bool have_now = mono_now(&now);
+    uint32_t taken = 0;
+    uint32_t retry = 0;
+    uint32_t rows_dropped = 0;
+
+    pthread_mutex_lock(&ctx->ds_lock);
+    if (ctx->reclaim.count > 0U &&
+        !(have_now && ts_before(&now, &ctx->reclaim_retry_at))) {
+        taken = reclaim_take_locked(ctx, batch, kind);
+    }
+    pthread_mutex_unlock(&ctx->ds_lock);
+
+    for (uint32_t i = 0; i < taken; i++) {
+        bool done = (kind[i] == RECLAIM_GC) ? slot_reclaim(ctx, &batch[i])
+                                            : slot_drop_row(ctx, &batch[i]);
+
+        if (!done) {
+            batch[retry++] = batch[i];    /* retry <= i */
+        } else if (kind[i] == RECLAIM_ROW) {
+            rows_dropped++;
+        }
+    }
+    if (rows_dropped > 0U) {
+        MDS_LOG_WARN(LOG_COMP_MDS,
+            "ds_prealloc: %u unused slots dropped: their pool rows are "
+            "deleted and their DS files, if any, left alone, as they are "
+            "not known to be on their DS's current storage",
+            (unsigned)rows_dropped);
+    }
+    if (retry > 0U) {
+        reclaim_requeue(ctx, batch, retry);
+    }
 }
 
 /* -----------------------------------------------------------------------
@@ -1426,6 +1592,7 @@ struct ds_work {
     uint32_t             ds_id;
     uint32_t             gen;      /* VERIFY: trk->gen when it started */
     uint32_t             moved;    /* slots taken off the parked list */
+    uint32_t             stale;    /* older-generation slots dropped */
     struct ring_span     span;     /* rings that serve the DS */
     struct slot_vec      take;     /* slots to put back into the rings */
     struct prealloc_slot sample;   /* VERIFY: the slot to check */
@@ -1441,11 +1608,11 @@ enum verdict_outcome {
 
 /*
  * Decide what @trk needs and claim it in @work: a usable DS with parked
- * slots gets them back; an online DS that is not verified is handled
- * once every ring has synced to the epoch it was invalidated at (so all
- * its slots are parked) -- accepted at once with nothing parked,
- * otherwise one parked slot is checked.  Returns true when it claimed
- * work.  ds_lock held.
+ * slots gets back those of its current generation (older ones are
+ * dropped); an online DS that is not verified is handled once every ring
+ * has synced to the epoch it was invalidated at (so all its slots are
+ * parked) -- accepted at once with nothing parked, otherwise one parked
+ * slot is checked.  Returns true when it claimed work.  ds_lock held.
  */
 static bool ds_work_claim(struct ds_prealloc_ctx *ctx, struct ds_track *trk,
                           const struct timespec *now, bool have_now,
@@ -1456,13 +1623,15 @@ static bool ds_work_claim(struct ds_prealloc_ctx *ctx, struct ds_track *trk,
     }
     if (track_usable(trk)) {
         if (trk->parked == 0U ||
-            !slot_vec_reserve(&work->take, trk->parked)) {
+            !slot_vec_reserve(&work->take, trk->parked) ||
+            !slot_vec_reserve(&ctx->reclaim, trk->parked)) {
             return false;
         }
         work->kind = DS_WORK_RETURN;
         work->ds_id = trk->ds_id;
         work->span = ring_span_for(ctx, trk->elig_idx);
-        work->moved = parked_take(ctx, trk, &work->take);
+        work->moved = parked_take(ctx, trk, &work->take, trk->gen, true,
+                                  &work->stale);
         return true;
     }
     if (!trk->online || trk->verified ||
@@ -1490,8 +1659,11 @@ static bool ds_work_claim(struct ds_prealloc_ctx *ctx, struct ds_track *trk,
 
 /*
  * Apply @result to @work's DS: pass moves its parked slots into
- * @work->take, fail queues them for reclaim, and either way the DS is
- * then usable for fresh slots.  ds_lock held.
+ * @work->take as slots of its current generation; fail queues them to be
+ * dropped (pool rows deleted, files left alone: they are not on the DS's
+ * current storage, which may hold an unrelated file under the same
+ * name).  Either way the DS is then usable for fresh slots.  ds_lock
+ * held.
  */
 static enum verdict_outcome ds_verdict_apply_locked(
     struct ds_prealloc_ctx *ctx, struct ds_work *work,
@@ -1508,10 +1680,13 @@ static enum verdict_outcome ds_verdict_apply_locked(
     }
     if (result == VERIFY_PASS && slot_vec_reserve(&work->take, trk->parked)) {
         work->span = ring_span_for(ctx, trk->elig_idx);
-        work->moved = parked_take(ctx, trk, &work->take);
+        work->moved = parked_take(ctx, trk, &work->take, trk->gen, false,
+                                  &work->stale);
     } else if (result == VERIFY_FAIL &&
                slot_vec_reserve(&ctx->reclaim, trk->parked)) {
-        work->moved = parked_take(ctx, trk, &ctx->reclaim);
+        work->moved = parked_take(ctx, trk, &ctx->reclaim,
+                                  DS_PREALLOC_GEN_UNKNOWN, false,
+                                  &work->stale);
     } else {
         trk->retry_at = have_now ? ts_add_ns(*now, DS_PREALLOC_TICK_NS) : *now;
         return VERDICT_DEFERRED;
@@ -1564,8 +1739,8 @@ static void ds_work_verify(struct ds_prealloc_ctx *ctx, struct ds_work *work)
     } else if (outcome == VERDICT_FAILED) {
         MDS_LOG_WARN(LOG_COMP_MDS,
             "ds_prealloc: DS %u failed verification (%s): %u held-back "
-            "slots will be reclaimed", (unsigned)work->ds_id, what,
-            (unsigned)work->moved);
+            "slots will be dropped (pool rows deleted, DS files left "
+            "alone)", (unsigned)work->ds_id, what, (unsigned)work->moved);
         kick_workers(ctx);
     } else if (outcome == VERDICT_DEFERRED) {
         MDS_LOG_INFO(LOG_COMP_MDS,
@@ -1599,9 +1774,17 @@ static bool ds_service_one(struct ds_prealloc_ctx *ctx)
     switch (work.kind) {
     case DS_WORK_RETURN:
         slots_return(ctx, &work.take, &work.span);
-        MDS_LOG_INFO(LOG_COMP_MDS,
-            "ds_prealloc: DS %u: %u held-back slots returned to the pool",
-            (unsigned)work.ds_id, (unsigned)work.moved);
+        if (work.moved > 0U) {
+            MDS_LOG_INFO(LOG_COMP_MDS,
+                "ds_prealloc: DS %u: %u held-back slots returned to the "
+                "pool", (unsigned)work.ds_id, (unsigned)work.moved);
+        }
+        if (work.stale > 0U) {
+            MDS_LOG_WARN(LOG_COMP_MDS,
+                "ds_prealloc: DS %u: %u held-back slots of an older "
+                "generation will be dropped (pool rows deleted, DS files "
+                "left alone)", (unsigned)work.ds_id, (unsigned)work.stale);
+        }
         break;
     case DS_WORK_ACCEPT:
         log_ds_event(work.ds_id, DS_EVENT_USABLE);
@@ -1625,7 +1808,9 @@ static bool ds_service_one(struct ds_prealloc_ctx *ctx)
  * Dispose of a slot whose pool-row insert failed, so the row may or may
  * not exist.  Its fileid was never handed out and nobody else knows it,
  * so its DS file is ours alone: reclaim it atomically if the row exists,
- * otherwise queue the GC record directly.
+ * otherwise queue the GC record directly -- unless its DS changed while
+ * the slot was made, when the file is not known to be on the DS's
+ * current storage and only the row (if the insert landed) is deleted.
  */
 static void discard_unpublished(struct ds_prealloc_ctx *ctx,
                                 const struct prealloc_slot *slot,
@@ -1633,8 +1818,21 @@ static void discard_unpublished(struct ds_prealloc_ctx *ctx,
 {
     struct mds_catalogue *cat = (struct mds_catalogue *)ctx->cat;
     const uint32_t hint = MDS_GC_SWEEP_GEOM(1, 1);
+    enum reclaim_kind kind;
     enum mds_status st;
 
+    pthread_mutex_lock(&ctx->ds_lock);
+    kind = reclaim_kind_locked(ctx, slot);
+    pthread_mutex_unlock(&ctx->ds_lock);
+    if (kind != RECLAIM_GC) {
+        st = mds_cat_prealloc_pool_delete(cat, slot->fileid);
+        MDS_LOG_WARN(LOG_COMP_MDS,
+            "ds_prealloc: pool row insert for slot %llu on DS %u failed "
+            "(status %d) while the DS changed; its DS file is left alone "
+            "(row delete status %d)", (unsigned long long)slot->fileid,
+            (unsigned)slot->entry.ds_id, (int)insert_st, (int)st);
+        return;
+    }
     st = mds_cat_prealloc_pool_reclaim(cat, slot->fileid, slot->entry.ds_id,
                                        slot->entry.nfs_fh,
                                        slot->entry.nfs_fh_len, hint);
@@ -1655,10 +1853,30 @@ static void discard_unpublished(struct ds_prealloc_ctx *ctx,
 }
 
 /*
+ * Start making a slot on @ds_id: return the DS's current generation, or
+ * DS_PREALLOC_GEN_UNKNOWN when the DS is no longer usable or is getting
+ * its slots back.  Refill worker only.
+ */
+static uint32_t ring_claim_ds(struct ds_prealloc_ctx *ctx, uint32_t ds_id)
+{
+    const struct ds_track *trk;
+    uint32_t gen = DS_PREALLOC_GEN_UNKNOWN;
+
+    pthread_mutex_lock(&ctx->ds_lock);
+    trk = track_find(ctx, ds_id);
+    if (trk != NULL && track_usable(trk) && !trk->returning) {
+        gen = trk->gen;
+    }
+    pthread_mutex_unlock(&ctx->ds_lock);
+    return gen;
+}
+
+/*
  * Produce ONE ready slot on one of the usable DSes this ring serves:
  * reserve a fileid, pre-create the 0-byte DS file and capture its FH,
  * and persist the pool row.  Returns 0 on success, -1 when no slot was
- * produced.  Refill worker only.
+ * produced, 1 when the chosen DS changed since the ring synced (sync
+ * first).  Refill worker only.
  */
 static int produce_slot(struct ds_prealloc_ctx *ctx,
                         struct prealloc_ring *ring,
@@ -1668,6 +1886,7 @@ static int produce_slot(struct ds_prealloc_ctx *ctx,
     const struct ds_cache *cache = ctx->cache;
     struct mds_ds_map_entry entry;
     uint64_t fileid = 0;
+    uint32_t gen;
     enum mds_status st;
 
     memset(&entry, 0, sizeof(entry));
@@ -1681,6 +1900,10 @@ static int produce_slot(struct ds_prealloc_ctx *ctx,
                              1, 1, ctx->stripe_unit, &entry);
     if (st != MDS_OK || entry.ds_id >= DS_PREALLOC_DS_ID_LIMIT) {
         return -1;
+    }
+    gen = ring_claim_ds(ctx, entry.ds_id);
+    if (gen == DS_PREALLOC_GEN_UNKNOWN) {
+        return 1;
     }
     st = mds_cat_alloc_fileid(cat, NULL, &fileid);
     if (st != MDS_OK || fileid == 0) {
@@ -1728,6 +1951,7 @@ static int produce_slot(struct ds_prealloc_ctx *ctx,
     memset(slot, 0, sizeof(*slot));
     slot->fileid      = fileid;
     slot->stripe_unit = ctx->stripe_unit;
+    slot->gen         = gen;
     slot->entry       = entry;
 
     /* Persist the pool row: it keeps the slot across a restart and is
@@ -1811,18 +2035,22 @@ static uint32_t ring_room_or_wait(struct prealloc_ring *ring,
 }
 
 /* Publish a slot this ring's worker made; if returned slots filled the
- * ring meanwhile, another ring takes it, or it is reclaimed. */
+ * ring meanwhile, another ring takes it, or it is reclaimed.  A slot
+ * whose DS changed while it was made is parked instead. */
 static void ring_publish_made(struct prealloc_ring *ring,
                               const struct prealloc_slot *slot)
 {
     struct ds_prealloc_ctx *ctx = ring->ctx;
     struct ring_span own = {ring->index, ctx->ring_count, 1U};
+    enum push_result res = ring_push_checked(ring, slot);
 
-    if (ring_push(ring, slot)) {
-        return;
+    if (res == PUSH_FULL) {
+        res = place_slot(ctx, &own, 0U, slot);
     }
-    if (!place_slot(ctx, &own, 0U, slot)) {
+    if (res == PUSH_FULL) {
         reclaim_queue(ctx, slot);
+    } else if (res == PUSH_LOST) {
+        log_dropped(1U);
     }
 }
 
@@ -1840,6 +2068,7 @@ static uint32_t refill_round(struct prealloc_ring *ring, uint32_t want,
     *failed = false;
     for (uint32_t i = 0; i < want; i++) {
         struct prealloc_slot slot;
+        int rc;
 
         if (pool_stopping(ctx) ||
             atomic_load_explicit(&ctx->epoch, memory_order_acquire) !=
@@ -1847,7 +2076,11 @@ static uint32_t refill_round(struct prealloc_ring *ring, uint32_t want,
                                      memory_order_relaxed)) {
             break;
         }
-        if (produce_slot(ctx, ring, &slot) != 0) {
+        rc = produce_slot(ctx, ring, &slot);
+        if (rc > 0) {
+            break;    /* its DS changed: sync first */
+        }
+        if (rc < 0) {
             mfetch_add(&g_branch_metrics.prealloc_refill_failures, 1);
             *failed = true;
             break;
@@ -2116,6 +2349,7 @@ static void slot_from_row(const struct ds_prealloc_ctx *ctx,
     slot->fileid = row->fileid;
     slot->stripe_unit = (row->stripe_unit != 0U) ? row->stripe_unit
                                                  : ctx->stripe_unit;
+    slot->gen = DS_PREALLOC_GEN_UNKNOWN;    /* until its DS is verified */
     slot->has_row = true;
     slot->entry.ds_id = row->ds_id;
     slot->entry.nfs_fh_len = row->nfs_fh_len;    /* <= MDS_NFS_FH_MAX */
@@ -2155,7 +2389,7 @@ static void recover_park_locked(struct ds_prealloc_ctx *ctx,
 
         if (trk->parked > 0U && trk->verified) {
             trk->verified = false;
-            trk->gen++;
+            track_new_gen(trk);
         }
         (void)track_publish(ctx, trk);
     }

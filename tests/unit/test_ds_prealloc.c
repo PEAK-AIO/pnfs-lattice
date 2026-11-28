@@ -503,16 +503,39 @@ static bool pop_n(struct ds_prealloc_ctx *ctx, uint32_t n,
     return true;
 }
 
+/* Poll until none of @fileids has a pool row; false after WAIT_MS. */
+static bool wait_rows_gone(struct mds_catalogue *db, const uint64_t *fileids,
+                           uint32_t n)
+{
+    for (int waited = 0; waited <= WAIT_MS; waited += 5) {
+        uint32_t left = 0;
+
+        for (uint32_t i = 0; i < n; i++) {
+            bool found = false;
+
+            (void)pool_rows(db, fileids[i], &found);
+            left += found ? 1U : 0U;
+        }
+        if (left == 0U) {
+            return true;
+        }
+        usleep(5000);
+    }
+    return false;
+}
+
 /*
  * Fault injection around memdb's pool ops: duplicate every scanned row,
- * or fail the next N row deletes (recording the last failed fileid).
- * Only the test thread and init touch these ops, never the workers.
+ * fail the next N row deletes (recording the last failed fileid), or fail
+ * every reclaim while asked to.  The workers reach these ops too, so the
+ * knobs are atomics.
  */
 static struct mds_authority_ops wrap_ops;
 static const struct mds_authority_ops *wrap_base;
-static bool wrap_dup_scan;
-static uint32_t wrap_fail_deletes;
-static uint64_t wrap_failed_fileid;
+static _Atomic bool wrap_dup_scan;
+static _Atomic uint32_t wrap_fail_deletes;
+static _Atomic uint64_t wrap_failed_fileid;
+static _Atomic bool wrap_fail_reclaim;
 
 static enum mds_status wrap_pool_scan(struct mds_catalogue *cat,
                                       uint32_t owner,
@@ -539,12 +562,27 @@ static enum mds_status wrap_pool_scan(struct mds_catalogue *cat,
 static enum mds_status wrap_pool_delete(struct mds_catalogue *cat,
                                         uint64_t fileid)
 {
-    if (wrap_fail_deletes > 0U) {
-        wrap_fail_deletes--;
-        wrap_failed_fileid = fileid;
+    uint32_t left = atomic_load(&wrap_fail_deletes);
+
+    if (left > 0U &&
+        atomic_compare_exchange_strong(&wrap_fail_deletes, &left,
+                                       left - 1U)) {
+        atomic_store(&wrap_failed_fileid, fileid);
         return MDS_ERR_IO;
     }
     return wrap_base->prealloc_pool_delete(cat, fileid);
+}
+
+static enum mds_status wrap_pool_reclaim(struct mds_catalogue *cat,
+                                         uint64_t fileid, uint32_t ds_id,
+                                         const uint8_t *nfs_fh,
+                                         uint32_t fh_len, uint32_t hint)
+{
+    if (atomic_load(&wrap_fail_reclaim)) {
+        return MDS_ERR_IO;
+    }
+    return wrap_base->prealloc_pool_reclaim(cat, fileid, ds_id, nfs_fh,
+                                            fh_len, hint);
 }
 
 static void wrap_install(struct mds_catalogue *db)
@@ -553,9 +591,11 @@ static void wrap_install(struct mds_catalogue *db)
     wrap_ops = *db->auth_ops;
     wrap_ops.prealloc_pool_scan = wrap_pool_scan;
     wrap_ops.prealloc_pool_delete = wrap_pool_delete;
-    wrap_dup_scan = false;
-    wrap_fail_deletes = 0;
-    wrap_failed_fileid = 0;
+    wrap_ops.prealloc_pool_reclaim = wrap_pool_reclaim;
+    atomic_store(&wrap_dup_scan, false);
+    atomic_store(&wrap_fail_deletes, 0U);
+    atomic_store(&wrap_failed_fileid, 0U);
+    atomic_store(&wrap_fail_reclaim, false);
     db->auth_ops = &wrap_ops;
 }
 
@@ -872,8 +912,10 @@ static void test_offline_seen_without_refresh(void)
 /* -------------------------------------------------------------------
  * Test 14: a DS whose address changes is re-verified before its slots
  * are used again.  Its slots were made without an FH; with synthetic
- * FHs switched on, verification expects one, fails, and the 16 slots
- * are reclaimed: one GC record per deleted pool row, none handed out.
+ * FHs switched on, verification expects one and fails.  The 16 slots
+ * are dropped: their pool rows are deleted but no GC record is written
+ * (their files are not known to be on the DS's new storage, which may
+ * hold an unrelated file under the same name), and none is handed out.
  * ------------------------------------------------------------------- */
 
 static void test_readdressed_ds_reverified(void)
@@ -908,14 +950,9 @@ static void test_readdressed_ds_reverified(void)
     put_ds(db, 0, DS_ONLINE, 100);
     CHECK(ds_prealloc_refresh_ds_state(ctx) == 0);
 
-    CHECK(wait_eq(&bm->prealloc_discarded_entries, dropped0 + 16U));
-    CHECK(gc_rows(db) == gc0 + 16U);
-    for (uint32_t i = 0; i < n_held; i++) {
-        bool found = true;
-
-        (void)pool_rows(db, held[i], &found);
-        CHECK(!found);
-    }
+    CHECK(wait_rows_gone(db, held, n_held));
+    CHECK(gc_rows(db) == gc0);
+    CHECK(metric(&bm->prealloc_discarded_entries) == dropped0);
     CHECK(pop_n(ctx, 64, fileids, ds_ids));
     for (uint32_t i = 0; i < 64; i++) {
         CHECK(count_of(held, n_held, fileids[i]) == 0U);
@@ -1010,19 +1047,20 @@ static void test_recovery_restores_and_skips_consumed(void)
 }
 
 /* -------------------------------------------------------------------
- * Test 17: recovered slots whose DS fails verification are reclaimed.
+ * Test 17: recovered slots whose DS fails verification are dropped.
  * DS 0 starts offline, so nothing is checked until it comes online;
- * the rows' FHs do not match the synthetic ones, so all four are
- * reclaimed and none is handed out.
+ * the rows' FHs do not match the synthetic ones, so all four rows are
+ * deleted without a GC record and none is handed out.
  * ------------------------------------------------------------------- */
 
-static void test_recovery_failed_verification_reclaims(void)
+static void test_recovery_failed_verification_drops(void)
 {
     struct mds_catalogue *db = open_test_catalogue();
     struct ds_prealloc_ctx *ctx = NULL;
     uint64_t occ0 = metric(&bm->prealloc_pool_occupancy);
     uint64_t parked0 = metric(&bm->prealloc_parked_entries);
     uint64_t dropped0 = metric(&bm->prealloc_discarded_entries);
+    uint64_t recovered[4];
     uint64_t fileids[64];
     uint32_t ds_ids[64];
     uint32_t gc0;
@@ -1030,7 +1068,8 @@ static void test_recovery_failed_verification_reclaims(void)
     assert(db != NULL);
     put_ds(db, 0, DS_OFFLINE, 0);
     for (uint32_t i = 0; i < 4; i++) {
-        insert_row(db, SEED_FILEID + i, 0, 0xAA, 16);
+        recovered[i] = SEED_FILEID + i;
+        insert_row(db, recovered[i], 0, 0xAA, 16);
     }
     gc0 = gc_rows(db);
 
@@ -1046,15 +1085,10 @@ static void test_recovery_failed_verification_reclaims(void)
     put_ds(db, 0, DS_ONLINE, 0);
     CHECK(ds_prealloc_refresh_ds_state(ctx) == 0);
 
-    CHECK(wait_eq(&bm->prealloc_discarded_entries, dropped0 + 4U));
-    CHECK(metric(&bm->prealloc_parked_entries) == parked0);
-    CHECK(gc_rows(db) == gc0 + 4U);
-    for (uint32_t i = 0; i < 4; i++) {
-        bool found = true;
-
-        (void)pool_rows(db, SEED_FILEID + i, &found);
-        CHECK(!found);
-    }
+    CHECK(wait_rows_gone(db, recovered, 4));
+    CHECK(wait_eq(&bm->prealloc_parked_entries, parked0));
+    CHECK(gc_rows(db) == gc0);
+    CHECK(metric(&bm->prealloc_discarded_entries) == dropped0);
     CHECK(wait_eq(&bm->prealloc_pool_occupancy, occ0 + 32U));
     CHECK(pop_n(ctx, 64, fileids, ds_ids));
     for (uint32_t i = 0; i < 4; i++) {
@@ -1198,6 +1232,53 @@ static void test_pop_row_delete_failure(void)
 }
 
 /* -------------------------------------------------------------------
+ * Test 20b: a slot queued for reclaim whose DS changes before the
+ * reclaim runs gets no GC record -- the DS id may by then point at other
+ * storage -- only its pool row is deleted.  The reclaim is held back by
+ * failing it until the DS has changed.
+ * ------------------------------------------------------------------- */
+
+static void test_queued_reclaim_after_ds_change(void)
+{
+    struct mds_catalogue *db = open_test_catalogue();
+    struct ds_prealloc_ctx *ctx = NULL;
+    struct mds_ds_map_entry entry;
+    uint64_t occ0 = metric(&bm->prealloc_pool_occupancy);
+    uint64_t dropped0 = metric(&bm->prealloc_discarded_entries);
+    uint64_t handed = 0;
+    uint64_t queued = 0;
+    uint32_t su = 0;
+    uint32_t gc0;
+
+    assert(db != NULL);
+    seed_ds(db, 0);
+    wrap_install(db);
+    CHECK(ds_prealloc_init(db, NULL, 16, &ctx) == 0);
+    if (ctx != NULL) {
+        CHECK(wait_eq(&bm->prealloc_pool_occupancy, occ0 + 32U));
+        gc0 = gc_rows(db);
+        atomic_store(&wrap_fail_reclaim, true);
+        atomic_store(&wrap_fail_deletes, 1U);
+        CHECK(ds_prealloc_pop(ctx, &entry, &su, &handed) == 0);
+        queued = atomic_load(&wrap_failed_fileid);
+        CHECK(queued != 0U && queued != handed);
+
+        /* The DS changes while the slot waits in the reclaim queue. */
+        put_ds(db, 0, DS_OFFLINE, 0);
+        CHECK(ds_prealloc_refresh_ds_state(ctx) == 0);
+        atomic_store(&wrap_fail_reclaim, false);
+
+        CHECK(wait_rows_gone(db, &queued, 1));
+        CHECK(!gc_has(db, queued));
+        CHECK(gc_rows(db) == gc0);
+        CHECK(metric(&bm->prealloc_discarded_entries) == dropped0);
+        ds_prealloc_destroy(ctx);
+    }
+    wrap_remove(db);
+    mds_catalogue_close(db);
+}
+
+/* -------------------------------------------------------------------
  * Test 21: no refill attempts while no DS is usable (the old workers
  * retried every 20 ms per ring).
  * ------------------------------------------------------------------- */
@@ -1305,12 +1386,14 @@ int main(void)
     run_test("test_reclaim_contract", test_reclaim_contract);
     run_test("test_recovery_restores_and_skips_consumed",
              test_recovery_restores_and_skips_consumed);
-    run_test("test_recovery_failed_verification_reclaims",
-             test_recovery_failed_verification_reclaims);
+    run_test("test_recovery_failed_verification_drops",
+             test_recovery_failed_verification_drops);
     run_test("test_restart_hands_out_once", test_restart_hands_out_once);
     run_test("test_duplicate_rows_restore_once",
              test_duplicate_rows_restore_once);
     run_test("test_pop_row_delete_failure", test_pop_row_delete_failure);
+    run_test("test_queued_reclaim_after_ds_change",
+             test_queued_reclaim_after_ds_change);
     run_test("test_no_refill_polling_without_ds",
              test_no_refill_polling_without_ds);
     run_test("test_metrics_accuracy", test_metrics_accuracy);

@@ -99,11 +99,21 @@ New `src/modules/ds_prealloc/ds_prealloc.c` (replaces stub when option ON):
   or re-addressed are parked, never handed out. When it is ONLINE again and every
   ring has parked its slots, a worker looks up one parked slot's FH on the DS
   (`mds_proxy_ds_file_fh_lookup`, never a create): a match returns the parked slots
-  to the rings, anything else reclaims them.
-- **Reclamation**: a slot that was never handed out is destroyed only by
-  `mds_cat_prealloc_pool_reclaim`, which inserts its GC record and deletes its pool
-  row in one transaction and writes nothing if the row is already gone; it runs
-  only while the DS is online. A crash leaves either the row or the GC record.
+  to the rings, anything else drops them (see **Reclamation**).
+- **Generations**: each DS has a generation, bumped whenever it stops being usable
+  or changes address or export; each slot records the generation under which its
+  file is known to be on the DS's current storage (made then, or confirmed by a
+  check). Only a slot of the current generation is handed out, put into a ring or
+  reclaimed through the GC.
+- **Reclamation**: a slot that was never handed out and whose file is known to be
+  on its DS's current storage is destroyed only by `mds_cat_prealloc_pool_reclaim`,
+  which inserts its GC record and deletes its pool row in one transaction and
+  writes nothing if the row is already gone; it runs only while the DS is usable.
+  A crash leaves either the row or the GC record. Any other unused slot (its DS
+  failed the check, or changed while the slot waited) is dropped: only its pool
+  row is deleted and its file, if any, is left. The GC unlinks by name on whatever
+  storage the DS id points to when it runs, so a replaced or re-addressed DS could
+  otherwise lose an unrelated file of the same name.
 - **Recovery** (catalogue only, no DS I/O at start): this MDS's pool rows are
   scanned, de-duplicated and validated; rows whose fileid is already an inode
   (`mds_cat_ns_fileids_exist`, batched) are consumed leftovers and only the row is
