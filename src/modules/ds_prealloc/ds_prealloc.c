@@ -191,33 +191,31 @@ struct prealloc_ring {
     bool                    refill_started;
 };
 
+/* Fields are ordered by size to avoid padding; the comments say which
+ * lock, if any, protects them. */
 struct ds_prealloc_ctx {
     const struct mds_catalogue *cat;
     struct mds_proxy_ctx       *proxy;
-    enum mds_placement_policy   policy;
     /* Attached after init, while the workers already run: atomic. */
     const struct ds_cache * _Atomic cache;
+    struct prealloc_ring       *rings;
+    uint64_t                    capacity;      /* slots over all rings */
+    enum mds_placement_policy   policy;
     uint32_t                    stripe_unit;
-
     uint32_t                    self_mds_id;   /* 0 = single-MDS */
     uint32_t                    cluster_size;  /* >=1 */
-
-    struct prealloc_ring       *rings;
     uint32_t                    ring_count;
-    uint64_t                    capacity;      /* slots over all rings */
     _Atomic uint32_t            pop_rr;
 
-    /* refresh_lock: registry reads and their time stamp. */
+    /* refresh_lock: registry reads and their time stamp (and snap_read,
+     * below). */
     pthread_mutex_t             refresh_lock;
     struct timespec             snap_stamp;    /* CLOCK_MONOTONIC */
-    bool                        snap_read;
 
     /* DS state monitor: re-reads the registry every tick. */
     pthread_mutex_t             monitor_lock;
     pthread_cond_t              monitor_cond;  /* signalled on stop */
-    bool                        monitor_ready; /* lock + cond initialised */
     pthread_t                   monitor;
-    bool                        monitor_started;
 
     /* ds_lock: the fields below, up to the atomics. */
     pthread_mutex_t             ds_lock;
@@ -230,12 +228,15 @@ struct ds_prealloc_ctx {
     struct slot_vec             parked;        /* held until DS usable */
     struct slot_vec             reclaim;       /* to destroy (DS online) */
     struct timespec             reclaim_retry_at;
-    bool                        locks_ready;   /* set once, at init */
 
     _Atomic uint64_t            epoch;         /* bumped on DS changes */
     _Atomic uint64_t            kick;          /* bumped to wake workers */
     _Atomic uint8_t            *usable;        /* [DS_PREALLOC_DS_ID_LIMIT] */
 
+    bool                        snap_read;     /* refresh_lock */
+    bool                        monitor_ready; /* lock + cond initialised */
+    bool                        monitor_started;
+    bool                        locks_ready;   /* set once, at init */
     _Atomic bool                stop;
     /* Both set after init, while the workers already run: atomic. */
     _Atomic bool                synthetic_fh;
