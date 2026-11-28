@@ -96,10 +96,12 @@ New `src/modules/ds_prealloc/ds_prealloc.c` (replaces stub when option ON):
 - **DS health**: the registry (where `ds_health` records ONLINE/OFFLINE) is re-read
   at most once per second. A slot is handed out only while its DS is usable:
   registered, ONLINE and verified. Slots of a DS that is offline, draining, removed
-  or re-addressed are parked, never handed out. When it is ONLINE again and every
-  ring has parked its slots, a worker looks up one parked slot's FH on the DS
+  or re-addressed are parked, never handed out. When it is ONLINE again and the
+  rings have parked its slots, a worker looks up one parked slot's FH on the DS
   (`mds_proxy_ds_file_fh_lookup`, never a create): a match returns the parked slots
-  to the rings, anything else drops them (see **Reclamation**).
+  to the rings, anything else drops them (see **Reclamation**). A ring whose
+  worker is inside another DS (possibly blocked behind a hard mount) does not hold
+  up the check: its unusable slots are parked on its behalf.
 - **Generations**: each DS has a generation, bumped whenever it stops being usable
   or changes address or export; each slot records the generation under which its
   file is known to be on the DS's current storage (made then, or confirmed by a

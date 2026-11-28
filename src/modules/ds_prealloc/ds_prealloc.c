@@ -41,7 +41,8 @@
  *   again, a worker looks up the file handle of one parked slot on the
  *   DS: if it still matches, the parked slots go back into the rings; if
  *   not, they are dropped (see Persistence).  A DS whose address or
- *   export changes is treated the same way.
+ *   export changes is treated the same way.  A worker blocked inside one
+ *   DS does not hold up the check of another (rings_ready_for()).
  *
  * Generations:
  *   Each DS has a generation, bumped whenever it stops being usable or
@@ -179,7 +180,8 @@ struct ds_track {
     uint64_t           invalid_epoch; /* epoch at which it was last
                                        * invalidated: it is verified only
                                        * once every ring has synced to it
-                                       * (all its ring slots are parked) */
+                                       * or is busy inside another DS
+                                       * (see rings_ready_for()) */
     uint32_t           parked;      /* slots of this DS in ctx->parked */
     struct timespec    retry_at;    /* next verification attempt */
     struct mds_ds_info info;        /* latest registry entry */
@@ -207,6 +209,10 @@ struct prealloc_ring {
     /* Epoch this ring last synced to (written by its worker only;
      * UINT64_MAX until the first sync). */
     _Atomic uint64_t        seen_epoch;
+    /* DS (ds_id + 1) whose file system this ring's worker is in -- making
+     * a slot or checking the DS, possibly blocked behind a hard mount --
+     * or 0.  Set by the worker under ds_lock, cleared without it. */
+    _Atomic uint32_t        busy_ds;
 
     pthread_t               refill;
     bool                    refill_started;
@@ -518,19 +524,32 @@ static void track_new_gen(struct ds_track *trk)
 }
 
 /*
- * Has every ring synced to @epoch, i.e. parked its slots of DSes that
- * stopped being usable by then?  A ring that never synced has never
- * produced, so it counts as synced.
+ * Can the DS @ds_id, invalidated at @epoch, be checked now?  Every ring
+ * must have synced to @epoch, i.e. parked its slots of DSes unusable by
+ * then -- except a ring whose worker is inside another DS (making a slot
+ * or checking it, possibly blocked behind a hard mount): that worker is
+ * not making a slot of @ds_id, and rings_help_busy() parks the unusable
+ * slots of its ring on its behalf.  Whatever of @ds_id is still in such a
+ * ring belongs to an older generation and is never handed out.  A ring
+ * that never synced has never produced.  ds_lock held.
  */
-static bool rings_synced_to(struct ds_prealloc_ctx *ctx, uint64_t epoch)
+static bool rings_ready_for(struct ds_prealloc_ctx *ctx, uint64_t epoch,
+                            uint32_t ds_id)
 {
     for (uint32_t i = 0; i < ctx->ring_count; i++) {
-        uint64_t seen = atomic_load_explicit(&ctx->rings[i].seen_epoch,
+        const struct prealloc_ring *ring = &ctx->rings[i];
+        uint64_t seen = atomic_load_explicit(&ring->seen_epoch,
                                              memory_order_acquire);
+        uint32_t busy;
 
-        if (seen != UINT64_MAX && seen < epoch) {
-            return false;
+        if (seen == UINT64_MAX || seen >= epoch) {
+            continue;
         }
+        busy = atomic_load_explicit(&ring->busy_ds, memory_order_acquire);
+        if (busy != 0U && busy != ds_id + 1U) {
+            continue;
+        }
+        return false;
     }
     return true;
 }
@@ -1243,6 +1262,34 @@ static void ring_sync(struct prealloc_ring *ring)
 }
 
 /*
+ * Park, on behalf of workers busy inside a DS -- possibly blocked on a
+ * dead one behind a hard mount -- the slots in their rings whose DS is no
+ * longer usable, so that a DS that comes back can be checked without
+ * waiting for them (rings_ready_for()).  No lock held.
+ */
+static void rings_help_busy(struct ds_prealloc_ctx *ctx)
+{
+    uint64_t epoch = atomic_load_explicit(&ctx->epoch, memory_order_acquire);
+
+    for (uint32_t i = 0; i < ctx->ring_count; i++) {
+        struct prealloc_ring *ring = &ctx->rings[i];
+        uint64_t seen = atomic_load_explicit(&ring->seen_epoch,
+                                             memory_order_acquire);
+        uint32_t dropped = 0;
+
+        if (seen == UINT64_MAX || seen >= epoch ||
+            atomic_load_explicit(&ring->busy_ds,
+                                 memory_order_acquire) == 0U) {
+            continue;
+        }
+        pthread_mutex_lock(&ring->lock);
+        (void)ring_purge_locked(ring, &dropped);
+        pthread_mutex_unlock(&ring->lock);
+        log_dropped(dropped);
+    }
+}
+
+/*
  * Put a slot into a ring with room: @span's rings first (starting at an
  * offset given by @spread, so a batch is spread over them), then any
  * ring.  Returns PUSH_FULL when every ring is full; see
@@ -1609,10 +1656,10 @@ enum verdict_outcome {
 /*
  * Decide what @trk needs and claim it in @work: a usable DS with parked
  * slots gets back those of its current generation (older ones are
- * dropped); an online DS that is not verified is handled once every ring
- * has synced to the epoch it was invalidated at (so all its slots are
- * parked) -- accepted at once with nothing parked, otherwise one parked
- * slot is checked.  Returns true when it claimed work.  ds_lock held.
+ * dropped); an online DS that is not verified is handled once the rings
+ * are ready (rings_ready_for(): its slots are parked) -- accepted at once
+ * with nothing parked, otherwise one parked slot is checked.  Returns
+ * true when it claimed work.  ds_lock held.
  */
 static bool ds_work_claim(struct ds_prealloc_ctx *ctx, struct ds_track *trk,
                           const struct timespec *now, bool have_now,
@@ -1636,12 +1683,13 @@ static bool ds_work_claim(struct ds_prealloc_ctx *ctx, struct ds_track *trk,
     }
     if (!trk->online || trk->verified ||
         (have_now && ts_before(now, &trk->retry_at)) ||
-        !rings_synced_to(ctx, trk->invalid_epoch)) {
+        !rings_ready_for(ctx, trk->invalid_epoch, trk->ds_id)) {
         return false;
     }
     work->ds_id = trk->ds_id;
     if (trk->parked == 0U) {
-        /* No slot of it is left anywhere: nothing to check. */
+        /* Nothing parked to check.  A slot of it still in the ring of a
+         * busy worker is of an older generation and never handed out. */
         trk->verified = true;
         (void)track_publish(ctx, trk);
         epoch_bump(ctx);
@@ -1751,10 +1799,13 @@ static void ds_work_verify(struct ds_prealloc_ctx *ctx, struct ds_work *work)
 }
 
 /*
- * One step of DS bookkeeping for a refill worker; see ds_work_claim().
- * Returns true when it did something.  No lock held on entry or exit.
+ * One step of DS bookkeeping for @ring's refill worker; see
+ * ds_work_claim().  While it checks a DS it marks the ring busy inside
+ * that DS, so the checks of other DSes need not wait for it.  Returns true
+ * when it did something.  No lock held on entry or exit.
  */
-static bool ds_service_one(struct ds_prealloc_ctx *ctx)
+static bool ds_service_one(struct ds_prealloc_ctx *ctx,
+                           struct prealloc_ring *ring)
 {
     struct ds_work work;
     struct timespec now;
@@ -1768,6 +1819,10 @@ static bool ds_service_one(struct ds_prealloc_ctx *ctx)
         if (ds_work_claim(ctx, &ctx->tracks[t], &now, have_now, &work)) {
             break;
         }
+    }
+    if (work.kind == DS_WORK_VERIFY) {
+        atomic_store_explicit(&ring->busy_ds, work.ds_id + 1U,
+                              memory_order_release);
     }
     pthread_mutex_unlock(&ctx->ds_lock);
 
@@ -1792,6 +1847,7 @@ static bool ds_service_one(struct ds_prealloc_ctx *ctx)
         break;
     case DS_WORK_VERIFY:
         ds_work_verify(ctx, &work);
+        atomic_store_explicit(&ring->busy_ds, 0U, memory_order_release);
         break;
     default:
         break;
@@ -1853,11 +1909,15 @@ static void discard_unpublished(struct ds_prealloc_ctx *ctx,
 }
 
 /*
- * Start making a slot on @ds_id: return the DS's current generation, or
- * DS_PREALLOC_GEN_UNKNOWN when the DS is no longer usable or is getting
- * its slots back.  Refill worker only.
+ * Start making a slot on @ds_id: return the DS's current generation and
+ * mark @ring busy inside it, or DS_PREALLOC_GEN_UNKNOWN (nothing marked)
+ * when the DS is no longer usable or is getting its slots back.  Taking
+ * ds_lock orders this with DS state changes: a DS invalidated after this
+ * point finds the ring busy inside it, and its check waits for the slot.
+ * Refill worker only.
  */
-static uint32_t ring_claim_ds(struct ds_prealloc_ctx *ctx, uint32_t ds_id)
+static uint32_t ring_claim_ds(struct ds_prealloc_ctx *ctx,
+                              struct prealloc_ring *ring, uint32_t ds_id)
 {
     const struct ds_track *trk;
     uint32_t gen = DS_PREALLOC_GEN_UNKNOWN;
@@ -1866,6 +1926,8 @@ static uint32_t ring_claim_ds(struct ds_prealloc_ctx *ctx, uint32_t ds_id)
     trk = track_find(ctx, ds_id);
     if (trk != NULL && track_usable(trk) && !trk->returning) {
         gen = trk->gen;
+        atomic_store_explicit(&ring->busy_ds, ds_id + 1U,
+                              memory_order_release);
     }
     pthread_mutex_unlock(&ctx->ds_lock);
     return gen;
@@ -1876,7 +1938,8 @@ static uint32_t ring_claim_ds(struct ds_prealloc_ctx *ctx, uint32_t ds_id)
  * reserve a fileid, pre-create the 0-byte DS file and capture its FH,
  * and persist the pool row.  Returns 0 on success, -1 when no slot was
  * produced, 1 when the chosen DS changed since the ring synced (sync
- * first).  Refill worker only.
+ * first).  The ring may be left marked busy: the caller clears it once
+ * the slot is published.  Refill worker only.
  */
 static int produce_slot(struct ds_prealloc_ctx *ctx,
                         struct prealloc_ring *ring,
@@ -1901,7 +1964,7 @@ static int produce_slot(struct ds_prealloc_ctx *ctx,
     if (st != MDS_OK || entry.ds_id >= DS_PREALLOC_DS_ID_LIMIT) {
         return -1;
     }
-    gen = ring_claim_ds(ctx, entry.ds_id);
+    gen = ring_claim_ds(ctx, ring, entry.ds_id);
     if (gen == DS_PREALLOC_GEN_UNKNOWN) {
         return 1;
     }
@@ -1994,8 +2057,9 @@ static void ring_sleep(struct prealloc_ring *ring, int64_t ns,
 }
 
 /*
- * DS bookkeeping before a refill round.  This ring syncs first: a DS is
- * verified only once every ring has parked its slots.
+ * DS bookkeeping before a refill round.  This ring syncs first, and the
+ * rings of workers busy inside a DS are purged on their behalf: a DS is
+ * verified only once the rings have parked its slots.
  */
 static void refill_housekeeping(struct prealloc_ring *ring)
 {
@@ -2003,8 +2067,9 @@ static void refill_housekeeping(struct prealloc_ring *ring)
 
     (void)ds_state_refresh(ctx, false);
     ring_sync(ring);
+    rings_help_busy(ctx);
     for (uint32_t i = 0;
-         i < DS_PREALLOC_SERVICE_MAX && ds_service_one(ctx); i++) {
+         i < DS_PREALLOC_SERVICE_MAX && ds_service_one(ctx, ring); i++) {
         /* one DS returned, accepted or verified per step */
     }
     reclaim_some(ctx);
@@ -2077,6 +2142,14 @@ static uint32_t refill_round(struct prealloc_ring *ring, uint32_t want,
             break;
         }
         rc = produce_slot(ctx, ring, &slot);
+        if (rc == 0) {
+            mfetch_add(&g_branch_metrics.prealloc_refill_entries, 1);
+            made++;
+            ring_publish_made(ring, &slot);
+        }
+        /* The slot is in a ring, parked or queued (or was never made):
+         * this worker is no longer inside its DS. */
+        atomic_store_explicit(&ring->busy_ds, 0U, memory_order_release);
         if (rc > 0) {
             break;    /* its DS changed: sync first */
         }
@@ -2085,9 +2158,6 @@ static uint32_t refill_round(struct prealloc_ring *ring, uint32_t want,
             *failed = true;
             break;
         }
-        mfetch_add(&g_branch_metrics.prealloc_refill_entries, 1);
-        made++;
-        ring_publish_made(ring, &slot);
     }
     return made;
 }

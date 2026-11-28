@@ -524,11 +524,36 @@ static bool wait_rows_gone(struct mds_catalogue *db, const uint64_t *fileids,
     return false;
 }
 
+/* Poll @flag until it is set; false after WAIT_MS. */
+static bool wait_flag(_Atomic bool *flag)
+{
+    for (int waited = 0; waited < WAIT_MS; waited += 5) {
+        if (atomic_load(flag)) {
+            return true;
+        }
+        usleep(5000);
+    }
+    return atomic_load(flag);
+}
+
+/* Poll @value until it exceeds @floor; false after WAIT_MS. */
+static bool wait_above(_Atomic uint64_t *value, uint64_t floor)
+{
+    for (int waited = 0; waited < WAIT_MS; waited += 5) {
+        if (atomic_load(value) > floor) {
+            return true;
+        }
+        usleep(5000);
+    }
+    return atomic_load(value) > floor;
+}
+
 /*
  * Fault injection around memdb's pool ops: duplicate every scanned row,
- * fail the next N row deletes (recording the last failed fileid), or fail
- * every reclaim while asked to.  The workers reach these ops too, so the
- * knobs are atomics.
+ * fail the next N row deletes (recording the last failed fileid), fail
+ * every reclaim while asked to, or hold the refill worker that inserts a
+ * DS 0 pool row (standing in for a DS whose file system hangs).  The
+ * workers reach these ops too, so the knobs are atomics.
  */
 static struct mds_authority_ops wrap_ops;
 static const struct mds_authority_ops *wrap_base;
@@ -536,6 +561,8 @@ static _Atomic bool wrap_dup_scan;
 static _Atomic uint32_t wrap_fail_deletes;
 static _Atomic uint64_t wrap_failed_fileid;
 static _Atomic bool wrap_fail_reclaim;
+static _Atomic bool wrap_block_ds0;   /* hold DS 0 pool-row inserts */
+static _Atomic bool wrap_blocked;     /* a worker is held there */
 
 static enum mds_status wrap_pool_scan(struct mds_catalogue *cat,
                                       uint32_t owner,
@@ -573,6 +600,20 @@ static enum mds_status wrap_pool_delete(struct mds_catalogue *cat,
     return wrap_base->prealloc_pool_delete(cat, fileid);
 }
 
+static enum mds_status wrap_pool_insert(struct mds_catalogue *cat,
+                                        uint64_t fileid, uint32_t ds_id,
+                                        const uint8_t *nfs_fh,
+                                        uint32_t fh_len, uint32_t owner,
+                                        uint32_t stripe_unit)
+{
+    while (ds_id == 0U && atomic_load(&wrap_block_ds0)) {
+        atomic_store(&wrap_blocked, true);
+        usleep(1000);
+    }
+    return wrap_base->prealloc_pool_insert(cat, fileid, ds_id, nfs_fh,
+                                           fh_len, owner, stripe_unit);
+}
+
 static enum mds_status wrap_pool_reclaim(struct mds_catalogue *cat,
                                          uint64_t fileid, uint32_t ds_id,
                                          const uint8_t *nfs_fh,
@@ -591,11 +632,14 @@ static void wrap_install(struct mds_catalogue *db)
     wrap_ops = *db->auth_ops;
     wrap_ops.prealloc_pool_scan = wrap_pool_scan;
     wrap_ops.prealloc_pool_delete = wrap_pool_delete;
+    wrap_ops.prealloc_pool_insert = wrap_pool_insert;
     wrap_ops.prealloc_pool_reclaim = wrap_pool_reclaim;
     atomic_store(&wrap_dup_scan, false);
     atomic_store(&wrap_fail_deletes, 0U);
     atomic_store(&wrap_failed_fileid, 0U);
     atomic_store(&wrap_fail_reclaim, false);
+    atomic_store(&wrap_block_ds0, false);
+    atomic_store(&wrap_blocked, false);
     db->auth_ops = &wrap_ops;
 }
 
@@ -1279,6 +1323,66 @@ static void test_queued_reclaim_after_ds_change(void)
 }
 
 /* -------------------------------------------------------------------
+ * Test 20c: a refill worker stuck inside one DS (its file system hangs
+ * behind a hard mount) does not keep another DS that went away and came
+ * back from being verified and used again.  Two rings, one per DS; the
+ * worker of DS 0 is held inside a pool-row insert, already marked busy in
+ * DS 0, while DS 1 goes offline and comes back.
+ * ------------------------------------------------------------------- */
+
+static void test_blocked_worker_does_not_hold_other_ds(void)
+{
+    struct mds_catalogue *db = open_test_catalogue();
+    struct ds_prealloc_ctx *ctx = NULL;
+    uint64_t occ0 = metric(&bm->prealloc_pool_occupancy);
+    uint64_t parked0 = metric(&bm->prealloc_parked_entries);
+    uint64_t fileids[8];
+    uint32_t ds_ids[8];
+    bool got_ds1 = false;
+
+    assert(db != NULL);
+    seed_ds(db, 0);
+    seed_ds(db, 1);
+    wrap_install(db);
+    CHECK(ds_prealloc_init_ex2(db, NULL, PLACEMENT_RR, 32, 0, 1, 2,
+                               &ctx) == 0);
+    if (ctx == NULL) {
+        wrap_remove(db);
+        mds_catalogue_close(db);
+        return;
+    }
+    CHECK(wait_eq(&bm->prealloc_pool_occupancy, occ0 + 32U));
+
+    /* Pop until DS 0's worker refills and gets stuck in an insert. */
+    atomic_store(&wrap_block_ds0, true);
+    CHECK(pop_n(ctx, 8, fileids, ds_ids));
+    CHECK(wait_flag(&wrap_blocked));
+
+    /* DS 1 goes away and comes back while DS 0's worker is stuck. */
+    put_ds(db, 1, DS_OFFLINE, 1);
+    CHECK(ds_prealloc_refresh_ds_state(ctx) == 0);
+    CHECK(wait_above(&bm->prealloc_parked_entries, parked0));
+    put_ds(db, 1, DS_ONLINE, 1);
+    CHECK(ds_prealloc_refresh_ds_state(ctx) == 0);
+    CHECK(wait_eq(&bm->prealloc_parked_entries, parked0));
+    for (uint32_t i = 0; i < 8 && !got_ds1; i++) {
+        struct mds_ds_map_entry entry;
+        uint32_t su = 0;
+        uint64_t fileid = 0;
+
+        CHECK(ds_prealloc_pop(ctx, &entry, &su, &fileid) == 0);
+        got_ds1 = (entry.ds_id == 1U);
+    }
+    CHECK(got_ds1);
+    CHECK(atomic_load(&wrap_block_ds0));    /* DS 0 was stuck throughout */
+
+    atomic_store(&wrap_block_ds0, false);
+    ds_prealloc_destroy(ctx);
+    wrap_remove(db);
+    mds_catalogue_close(db);
+}
+
+/* -------------------------------------------------------------------
  * Test 21: no refill attempts while no DS is usable (the old workers
  * retried every 20 ms per ring).
  * ------------------------------------------------------------------- */
@@ -1394,6 +1498,8 @@ int main(void)
     run_test("test_pop_row_delete_failure", test_pop_row_delete_failure);
     run_test("test_queued_reclaim_after_ds_change",
              test_queued_reclaim_after_ds_change);
+    run_test("test_blocked_worker_does_not_hold_other_ds",
+             test_blocked_worker_does_not_hold_other_ds);
     run_test("test_no_refill_polling_without_ds",
              test_no_refill_polling_without_ds);
     run_test("test_metrics_accuracy", test_metrics_accuracy);
