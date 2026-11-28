@@ -342,6 +342,13 @@ void ds_prealloc_set_ds_cache(struct ds_prealloc_ctx *ctx,
     ctx->cache = cache;
 }
 
+int ds_prealloc_refresh_ds_state(struct ds_prealloc_ctx *ctx)
+{
+    /* CE reads the DS registry on every pop, so there is no cached DS
+     * state to refresh and no refill worker to wake. */
+    return (ctx != NULL) ? 0 : -1;
+}
+
 void ds_prealloc_destroy(struct ds_prealloc_ctx *ctx)
 {
     free(ctx);

@@ -77,13 +77,18 @@ int ds_prealloc_init_ex(const struct mds_catalogue *cat,
  *
  * Like ds_prealloc_init_ex() but the caller supplies this MDS's id, the
  * cluster size, and the ring count so the refill rings pre-create on a
- * DS group disjoint from the other MDSes (DS p -> MDS p % cluster_size).
- * The daemon (main.c) uses this entry point; ds_prealloc_init_ex() keeps
- * the single-MDS defaults (self=0, cluster=1) for the unit tests.
+ * DS group disjoint from the other MDSes: the DS registry is sorted by
+ * ds_id and the DS at position p belongs to MDS p % cluster_size (with
+ * fewer DSes than MDSes, MDS m shares DS (m - 1) % D).  Every ring
+ * produces on one of this MDS's DSes, so the whole pool is usable
+ * whatever the DS count.  The daemon (main.c) uses this entry point;
+ * ds_prealloc_init_ex() keeps the single-MDS defaults (self=0,
+ * cluster=1) for the unit tests.
  *
  * @param self_mds_id  This MDS's id (0 = single-MDS / no partitioning).
  * @param cluster_size Number of MDSes (clamped to >= 1).
- * @param ring_count   Number of rings + refill workers (0 = default).
+ * @param ring_count   Number of rings + refill workers (0 = default 4,
+ *                     at most 64).
  */
 int ds_prealloc_init_ex2(const struct mds_catalogue *cat,
                          struct mds_proxy_ctx *proxy,
@@ -133,7 +138,9 @@ int ds_prealloc_pop(struct ds_prealloc_ctx *ctx,
  *                     for the ring-empty synchronous fallback, which
  *                     allocates a fileid inline and never writes a pool
  *                     row.  NULL restores ds_prealloc_pop() behaviour:
- *                     the delete is issued here as its own transaction.
+ *                     the delete is issued here as its own transaction,
+ *                     and a slot whose delete fails is not handed out
+ *                     (it is reclaimed later and another one is used).
  * @return 0 on success, -1 on error (no DSes available).
  */
 int ds_prealloc_pop_ex(struct ds_prealloc_ctx *ctx,
@@ -213,6 +220,21 @@ int ds_prealloc_peek(const struct ds_prealloc_ctx *ctx,
  */
 void ds_prealloc_set_ds_cache(struct ds_prealloc_ctx *ctx,
                               const struct ds_cache *cache);
+
+/**
+ * @brief Re-read the DS registry now and wake the refill workers.
+ *
+ * The pool normally re-reads the registry (where ds_health records
+ * ONLINE/OFFLINE) at most once per second.  This forces an immediate
+ * read, so DS state changes take effect without waiting for that tick;
+ * the unit tests use it for determinism.  Safe to call at any time
+ * between init and destroy, from any thread.
+ *
+ * @param ctx  Prealloc context.
+ * @return 0 on success, -1 when @a ctx is NULL or the registry read
+ *         failed (the previous DS state is kept).
+ */
+int ds_prealloc_refresh_ds_state(struct ds_prealloc_ctx *ctx);
 
 /**
  * @brief Destroy the pool and free resources.
