@@ -258,11 +258,12 @@ Both share the same in-MDS pipeline:
    Before granting, a byte-range conflict-recall scan
    (`layout_recall_byte_range_for_holders`) recalls holders whose iomode
    conflicts and whose range overlaps the request.
-   `layoutget_newfile_fastpath = true` (default off) skips that scan when
-   the target file was created earlier in the SAME compound — a
-   brand-new fileid cannot have layout holders, so for the fused
-   OPEN(CREATE)+LAYOUTGET pattern the scan is a guaranteed-miss catalogue
-   round-trip.  Pre-existing files always keep the full scan.
+   `layoutget_newfile_fastpath` (default on) skips that scan when the
+   target file was created earlier in the SAME compound — no layout can
+   predate the create, and a client that reaches the new file after the
+   create committed finds the fused OPEN(CREATE)+LAYOUTGET pre-grant in
+   its own scan, so the scan has nothing to recall.  Pre-existing files
+   always keep the full scan.
 3. **Client I/O**.  Client opens the DSes named in the layout and reads or
    writes directly.  The MDS sees nothing.
 4. **LAYOUTCOMMIT**.  Client tells the MDS the new file size and mtime; the

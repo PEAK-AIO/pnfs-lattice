@@ -385,9 +385,12 @@ enum mds_status mds_config_load(const char *path, struct mds_config *cfg)
     cfg->hpc_serve_layouts = false;
     cfg->serve_layouts = true;
 
-    /* New-file LAYOUTGET fast path (Wave 3, T3.1).  Default off so a
-     * fresh upgrade reproduces today's conflict-recall behaviour. */
-    cfg->layoutget_newfile_fastpath = false;
+    /* New-file LAYOUTGET fast path (Wave 3, T3.1): skip the conflict-
+     * recall holder scan when the file was created earlier in the same
+     * compound.  On by default; op_layoutget explains why that scan has
+     * nothing to recall for such a file.  Set false to scan on every
+     * LAYOUTGET. */
+    cfg->layoutget_newfile_fastpath = true;
 
     /* Stripe lease duration (default 30s). */
     cfg->stripe_lease_duration_ms = 30000;

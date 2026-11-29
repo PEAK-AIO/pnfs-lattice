@@ -425,13 +425,17 @@ Reject I/O from clients lacking GPUDirect support.
 .B layoutget_newfile_fastpath
 .I bool
 (default
-.BR false ).
+.BR true ).
 Skip the LAYOUTGET conflict-recall holder scan when the target file
 was created earlier in the same compound (fused OPEN(CREATE) +
-LAYOUTGET).  A fileid that did not exist before the request cannot
-have layout holders, so the scan is a guaranteed-miss catalogue
-round-trip on the create hot path.  Pre-existing files always keep
-the full scan and byte-range recall behaviour.
+LAYOUTGET).  No layout can predate the create, and a client that
+reaches the new file after the create committed finds this
+compound's pre-grant in its own scan, so the scan has nothing to
+recall.  Pre-existing files always keep the full scan and byte-range
+recall behaviour.
+Set
+.B false
+to scan on every LAYOUTGET.
 .TP
 .BR open_state_file_buckets ", " open_state_stateid_buckets
 .IR uint ,

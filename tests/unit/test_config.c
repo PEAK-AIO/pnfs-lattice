@@ -259,6 +259,24 @@ static void test_hpc_pending_recovery_scan_key(void)
     unlink(path);
 }
 
+/* layoutget_newfile_fastpath is on unless the key turns it off. */
+static void test_layoutget_newfile_fastpath_key(void)
+{
+    char path[128];
+    struct mds_config cfg;
+
+    ASSERT_EQ(write_tmp_ini("", path), 0);
+    ASSERT_EQ(mds_config_load(path, &cfg), MDS_OK);
+    ASSERT_TRUE(cfg.layoutget_newfile_fastpath);
+    ASSERT_EQ(write_tmp_ini("layoutget_newfile_fastpath = false\n", path), 0);
+    ASSERT_EQ(mds_config_load(path, &cfg), MDS_OK);
+    ASSERT_TRUE(!cfg.layoutget_newfile_fastpath);
+    ASSERT_EQ(write_tmp_ini("layoutget_newfile_fastpath = true\n", path), 0);
+    ASSERT_EQ(mds_config_load(path, &cfg), MDS_OK);
+    ASSERT_TRUE(cfg.layoutget_newfile_fastpath);
+    unlink(path);
+}
+
 static void test_mountd_compat_defaults(void)
 {
     char path[128];
@@ -471,6 +489,7 @@ int main(void)
     RUN_TEST(test_out_of_range_rejected);
     RUN_TEST(test_rpc_listener_threads_key);
     RUN_TEST(test_hpc_pending_recovery_scan_key);
+    RUN_TEST(test_layoutget_newfile_fastpath_key);
 
     /* mountd_compat keys. */
     RUN_TEST(test_mountd_compat_defaults);
