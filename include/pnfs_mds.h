@@ -1063,12 +1063,13 @@ struct mds_config {
      * byte-range conflict-recall holder scan in op_layoutget is
      * skipped for a LAYOUTGET whose target file was created earlier
      * in the SAME compound (fused OPEN(CREATE) pregrant or stripe
-     * cache): no other client can hold a layout on a fileid that did
-     * not exist before this request, so the scan is a guaranteed-miss
-     * catalogue round-trip.  Pre-existing files always keep the full
-     * scan + recall behaviour regardless of this switch.
+     * cache): no layout on that fileid can predate the create, and a
+     * client that reaches the file after the create committed sees
+     * this compound's pre-grant in its own scan (see op_layoutget).
+     * Pre-existing files always keep the full scan + recall behaviour
+     * regardless of this switch.
      * INI key: layoutget_newfile_fastpath = true|false. */
-    bool layoutget_newfile_fastpath;                       /**< Default false. */
+    bool layoutget_newfile_fastpath;                       /**< Default true. */
 
     /* Transient protocol state caching.
      * When true, open_state and layout_state NDB persistence is

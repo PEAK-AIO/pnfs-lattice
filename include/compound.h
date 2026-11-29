@@ -1896,8 +1896,8 @@ struct layout_recall     *lr;
 	 * op_layoutget skips the byte-range conflict-recall holder
 	 * scan for a file created earlier in the SAME compound (fused
 	 * OPEN(CREATE) pregrant or stripe cache hit).  Populated from
-	 * cfg.layoutget_newfile_fastpath at compound init; default
-	 * false preserves the full scan for every LAYOUTGET.
+	 * cfg.layoutget_newfile_fastpath at compound init (default
+	 * true); false keeps the full scan for every LAYOUTGET.
 	 */
 	bool                      cfg_layoutget_newfile_fastpath;
 	uint32_t                  cfg_stripe_lease_duration_ms;

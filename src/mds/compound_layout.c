@@ -1368,22 +1368,30 @@ enum nfs4_status op_layoutget(struct compound_data *cd,
 	 * T3.1 (Wave 3) -- new-file LAYOUTGET fast path.
 	 *
 	 * A LAYOUTGET whose target file was created earlier in this
-	 * SAME compound cannot conflict with any other client's
-	 * layout: the fileid did not exist before this request (and
-	 * fileids are monotonic, never reused), so the holder scan is
-	 * a guaranteed-miss catalogue round-trip.  Both signals below
-	 * are set only on the OPEN(CREATE) create-success paths in
-	 * compound_data_io.c -- the open-existing branch (including
-	 * the EXCLUSIVE4 verifier-match replay) can never set them --
-	 * so the predicate is provably false for pre-existing files
-	 * and their scan + byte-range recall behaviour is unchanged.
+	 * SAME compound skips the holder scan.  The fileid did not
+	 * exist before this request (fileids are monotonic, never
+	 * reused), so no layout on it can predate the create.  Another
+	 * client can reach the file only once the create has committed,
+	 * and the fused create commits this compound's pre-grant in the
+	 * same transaction: a client racing in before this LAYOUTGET
+	 * finds that pre-grant in its own scan and recalls it like any
+	 * other holder.  The only difference skipping makes is that this
+	 * LAYOUTGET does not in turn recall that racing client's grant.
+	 * (A wide HPC-Shared create has no pre-grant; those files are
+	 * shared by design and arbitrated by the stripe leases below.)
+	 * The signals below are set only on the OPEN(CREATE) create-
+	 * success paths in compound_data_io.c -- the open-existing
+	 * branch (including the EXCLUSIVE4 verifier-match replay) can
+	 * never set them -- so the predicate is provably false for
+	 * pre-existing files and their scan + byte-range recall
+	 * behaviour is unchanged.
 	 *
 	 * The pregrant is only TESTED here, not consumed; consumption
 	 * stays below (after the stripe-lease checks) so an error
 	 * return between here and there still routes through
 	 * compound_process's revoke_unused_pregrant cleanup.
 	 *
-	 * Gated on layoutget_newfile_fastpath (default off).
+	 * Gated on layoutget_newfile_fastpath (default on).
 	 */
 	const bool created_this_compound =
 		(cd->layout_pregranted &&
