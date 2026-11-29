@@ -564,6 +564,10 @@ static enum mds_status compound_cat_inode_get(
 		return MDS_ERR_NOTFOUND;
 	}
 
+	/* This request read this inode version from the catalogue. */
+	cd->catalogue_read_fileid = out->fileid;
+	cd->catalogue_read_change = out->change;
+
 	/* Populate cache on miss. */
 	if (cd->icache != NULL) {
 		inode_cache_put(cd->icache, out);
@@ -651,6 +655,11 @@ void compound_inode_invalidate(struct compound_data *cd, uint64_t fileid)
 	    cd->saved_fh.fileid == fileid) {
 		cd->saved_inode_valid = false;
 	}
+	/* The inode is being changed: earlier reads no longer count as
+	 * current for compound_inode_read_this_request(). */
+	if (cd->catalogue_read_fileid == fileid) {
+		cd->catalogue_read_fileid = 0;
+	}
 	/* Evict from global cache so next read gets fresh data. */
 	if (cd->icache != NULL) {
 		inode_cache_invalidate(cd->icache, fileid);
@@ -670,6 +679,16 @@ void compound_dirent_invalidate(struct compound_data *cd,
 		return;
 	}
 	dirent_cache_invalidate(cd->dcache, parent_fileid, name);
+}
+
+bool compound_inode_read_this_request(const struct compound_data *cd,
+				      const struct mds_inode *inode)
+{
+	if (cd == NULL || inode == NULL || inode->fileid == 0) {
+		return false;
+	}
+	return cd->catalogue_read_fileid == inode->fileid &&
+	       cd->catalogue_read_change == inode->change;
 }
 
 void compound_ro_txn_reset(struct compound_data *cd)
@@ -765,6 +784,10 @@ enum mds_status compound_lookup_local_child(
 	if (child->flags & MDS_IFLAG_HPC_CREATE_PENDING) {
 		return MDS_ERR_NOTFOUND;
 	}
+
+	/* This request read the child from the catalogue. */
+	cd->catalogue_read_fileid = child->fileid;
+	cd->catalogue_read_change = child->change;
 
 	/* Populate both caches on miss. */
 	if (cd->dcache != NULL) {

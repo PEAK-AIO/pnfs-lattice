@@ -8,6 +8,7 @@
 #ifndef REFERRAL_H
 #define REFERRAL_H
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
 
@@ -19,11 +20,24 @@ struct mds_fs_location;
 
 /**
  * @brief Check if a fileid is a junction directory.
+ *
+ * Reads the inode from the catalogue (never from a cache).
  * @param cat     Catalogue handle.
  * @param fileid  Inode to check.
  * @return 1 if junction, 0 if not, -1 on error.
  */
 int referral_is_junction(struct mds_catalogue *cat, uint64_t fileid);
+
+/**
+ * @brief Junction test on an inode the caller already holds.
+ *
+ * Pure function, no catalogue access: a junction is a directory with
+ * the sticky bit (S_ISVTX) set.  The answer is only as fresh as
+ * @inode; callers that need a fresh answer use referral_is_junction().
+ * @param inode  Inode to test; NULL is treated as "not a junction".
+ * @return true if @inode is a directory with S_ISVTX set.
+ */
+bool referral_inode_is_junction(const struct mds_inode *inode);
 
 /**
  * @brief Convenience check for compound dispatch.

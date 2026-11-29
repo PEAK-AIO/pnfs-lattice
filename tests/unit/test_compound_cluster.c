@@ -17,6 +17,7 @@
 #include <string.h>
 #include <assert.h>
 #include <unistd.h>
+#include <sys/stat.h>   /* S_ISVTX */
 
 #include "pnfs_mds.h"
 #include "compound.h"
@@ -26,6 +27,9 @@
 #include "mds_catalogue.h"
 #include "cluster_membership.h"
 #include "xdr_codec.h"
+#include "inode_cache.h"
+#include "dirent_cache.h"
+#include "catalogue_internal.h"   /* auth_ops, for the getattr counter */
 #include "test_helpers.h"
 
 /* -------------------------------------------------------------------
@@ -130,6 +134,56 @@ static struct nfs4_op mk_getattr_fs_locations(void)
     nfs4_bitmap_set(op.arg.getattr.requested, FATTR4_FS_LOCATIONS);
     nfs4_bitmap_set(op.arg.getattr.requested, FATTR4_FSID);
     return op;
+}
+
+static struct nfs4_op mk_getattr_mode(void)
+{
+    struct nfs4_op op;
+
+    memset(&op, 0, sizeof(op));
+    op.opnum = OP_GETATTR;
+    nfs4_bitmap_set(op.arg.getattr.requested, FATTR4_MODE);
+    nfs4_bitmap_set(op.arg.getattr.requested, FATTR4_FSID);
+    return op;
+}
+
+/* -------------------------------------------------------------------
+ * Catalogue getattr counter
+ *
+ * Wraps the backend's ns_getattr and counts calls for one fileid, so a
+ * test can prove which requests read that inode from the catalogue.
+ * The memdb lookup returns the child itself and never calls ns_getattr
+ * through the dispatch, so these counts come from the compound layer.
+ * ------------------------------------------------------------------- */
+
+static const struct mds_authority_ops *getattr_counter_base;
+static struct mds_authority_ops getattr_counter_ops;
+static uint64_t getattr_counter_fileid;
+static int getattr_counter_hits;
+
+static enum mds_status counting_ns_getattr(struct mds_catalogue *cat,
+                                           uint64_t fileid,
+                                           struct mds_inode *inode)
+{
+    if (fileid == getattr_counter_fileid) {
+        getattr_counter_hits++;
+    }
+    return getattr_counter_base->ns_getattr(cat, fileid, inode);
+}
+
+static void getattr_counter_start(struct mds_catalogue *cat, uint64_t fileid)
+{
+    getattr_counter_base = cat->auth_ops;
+    getattr_counter_ops = *cat->auth_ops;
+    getattr_counter_ops.ns_getattr = counting_ns_getattr;
+    cat->auth_ops = &getattr_counter_ops;
+    getattr_counter_fileid = fileid;
+    getattr_counter_hits = 0;
+}
+
+static void getattr_counter_stop(struct mds_catalogue *cat)
+{
+    cat->auth_ops = getattr_counter_base;
 }
 
 static struct nfs4_op mk_rename(const char *src, const char *dst)
@@ -323,6 +377,319 @@ static void test_lookup_junction_getattr_fs_locations(void)
     subtree_map_destroy(smap);
     mds_catalogue_close(db);
     cleanup_db();
+    PASS();
+}
+
+/* -------------------------------------------------------------------
+ * Junction test reuse of the held inode
+ *
+ * LOOKUP and GETATTR decide "is this a referral junction?" from the
+ * inode they already hold when that is as fresh as a catalogue read:
+ * always for a non-directory (an inode's type never changes), and for
+ * a directory only when this request read it from the catalogue.  An
+ * inode served from the cross-request inode cache is re-read.
+ * ------------------------------------------------------------------- */
+
+static void test_referral_inode_is_junction_pure(void)
+{
+    fprintf(stdout, "  test_referral_inode_is_junction_pure: ");
+    fflush(stdout);
+
+    struct mds_inode inode;
+
+    memset(&inode, 0, sizeof(inode));
+    inode.type = MDS_FTYPE_DIR;
+    inode.mode = 0777 | S_ISVTX;
+    ASSERT_TRUE(referral_inode_is_junction(&inode));
+    inode.mode = 01777 & ~S_ISVTX;
+    ASSERT_TRUE(!referral_inode_is_junction(&inode));
+    inode.type = MDS_FTYPE_REG;
+    inode.mode = 0644 | S_ISVTX;
+    ASSERT_TRUE(!referral_inode_is_junction(&inode));
+    ASSERT_TRUE(!referral_inode_is_junction(NULL));
+    PASS();
+}
+
+static void test_lookup_file_skips_junction_read(void)
+{
+    fprintf(stdout, "  test_lookup_file_skips_junction_read: ");
+    fflush(stdout);
+
+    struct mds_catalogue *cat = open_test_db();
+    ASSERT_TRUE(cat != NULL);
+    struct mds_inode file;
+    enum mds_status st = test_create_file(cat, MDS_FILEID_ROOT, "plain.dat",
+                                          0644, &file);
+    ASSERT_EQ(st, MDS_OK);
+    struct subtree_map *smap = NULL;
+    st = subtree_map_init(NULL, NULL, 1, "localhost", NULL, &smap);
+    ASSERT_EQ(st, MDS_OK);
+
+    struct compound_data cd;
+    compound_init(&cd);
+    cd.cat = cat;
+    cd.smap = smap;
+    cd.mds_id = 1;
+
+    struct nfs4_op ops[2];
+    struct nfs4_result results[2];
+    memset(results, 0, sizeof(results));
+    ops[0] = mk_putrootfh();
+    ops[1] = mk_lookup("plain.dat");
+
+    getattr_counter_start(cat, file.fileid);
+    uint32_t done = compound_process(&cd, ops, results, 2);
+    int hits = getattr_counter_hits;
+    getattr_counter_stop(cat);
+
+    ASSERT_EQ(done, 2);
+    ASSERT_EQ(results[1].status, NFS4_OK);
+    ASSERT_EQ(hits, 0);   /* was 1: the redundant junction re-read */
+
+    subtree_map_destroy(smap);
+    mds_catalogue_close(cat);
+    cleanup_db();
+    PASS();
+}
+
+static void test_lookup_fresh_dir_skips_junction_read(void)
+{
+    fprintf(stdout, "  test_lookup_fresh_dir_skips_junction_read: ");
+    fflush(stdout);
+
+    struct mds_catalogue *cat = open_test_db();
+    ASSERT_TRUE(cat != NULL);
+    struct mds_inode dir;
+    enum mds_status st = mds_cat_ns_create(cat, NULL, MDS_FILEID_ROOT,
+                                           "plain_dir", MDS_FTYPE_DIR,
+                                           0755, 0, 0, NULL, &dir);
+    ASSERT_EQ(st, MDS_OK);
+    struct subtree_map *smap = NULL;
+    st = subtree_map_init(NULL, NULL, 1, "localhost", NULL, &smap);
+    ASSERT_EQ(st, MDS_OK);
+
+    struct compound_data cd;
+    compound_init(&cd);
+    cd.cat = cat;
+    cd.smap = smap;
+    cd.mds_id = 1;
+
+    /* LOOKUP then GETATTR: neither re-reads the directory. */
+    struct nfs4_op ops[3];
+    struct nfs4_result results[3];
+    memset(results, 0, sizeof(results));
+    ops[0] = mk_putrootfh();
+    ops[1] = mk_lookup("plain_dir");
+    ops[2] = mk_getattr_mode();
+
+    getattr_counter_start(cat, dir.fileid);
+    uint32_t done = compound_process(&cd, ops, results, 3);
+    int hits = getattr_counter_hits;
+    getattr_counter_stop(cat);
+
+    ASSERT_EQ(done, 3);
+    ASSERT_EQ(results[1].status, NFS4_OK);
+    ASSERT_EQ(results[2].status, NFS4_OK);
+    ASSERT_TRUE(!results[2].res.getattr.has_referral);
+    ASSERT_EQ(hits, 0);   /* was 2: LOOKUP's and GETATTR's re-reads */
+
+    subtree_map_destroy(smap);
+    mds_catalogue_close(cat);
+    cleanup_db();
+    PASS();
+}
+
+static void test_lookup_fresh_junction_moved_without_reread(void)
+{
+    fprintf(stdout, "  test_lookup_fresh_junction_moved: ");
+    fflush(stdout);
+
+    struct mds_catalogue *cat = open_test_db();
+    ASSERT_TRUE(cat != NULL);
+    enum mds_status st = referral_create_junction(cat, MDS_FILEID_ROOT,
+                                                  "foreign", 3);
+    ASSERT_EQ(st, MDS_OK);
+    struct mds_inode junction;
+    st = mds_cat_ns_lookup(cat, MDS_FILEID_ROOT, "foreign", &junction);
+    ASSERT_EQ(st, MDS_OK);
+    struct subtree_map *smap = NULL;
+    st = subtree_map_init(NULL, NULL, 1, "localhost", NULL, &smap);
+    ASSERT_EQ(st, MDS_OK);
+    st = subtree_map_add(smap, "/foreign", 3, "mds3.example",
+                         SUBTREE_ACTIVE, 1);
+    ASSERT_EQ(st, MDS_OK);
+
+    struct compound_data cd;
+    compound_init(&cd);
+    cd.cat = cat;
+    cd.smap = smap;
+    cd.mds_id = 1;
+
+    struct nfs4_op ops[2];
+    struct nfs4_result results[2];
+    memset(results, 0, sizeof(results));
+    ops[0] = mk_putrootfh();
+    ops[1] = mk_lookup("foreign");
+
+    getattr_counter_start(cat, junction.fileid);
+    uint32_t done = compound_process(&cd, ops, results, 2);
+    int hits = getattr_counter_hits;
+    getattr_counter_stop(cat);
+
+    ASSERT_EQ(done, 2);
+    ASSERT_EQ(results[1].status, NFS4ERR_MOVED);
+    ASSERT_EQ(hits, 0);
+
+    subtree_map_destroy(smap);
+    mds_catalogue_close(cat);
+    cleanup_db();
+    PASS();
+}
+
+/*
+ * Stale-cache fixture: "split" is a plain directory when it enters the
+ * inode and dirent caches, and only then becomes a junction owned by
+ * MDS 3 (the junction helpers write the catalogue directly, so the
+ * cached copy keeps the old mode).  A held inode served from these
+ * caches must not decide the junction test.
+ */
+struct stale_fixture {
+    struct mds_catalogue *cat;
+    struct subtree_map   *smap;
+    struct inode_cache   *icache;
+    struct dirent_cache  *dcache;
+    uint64_t              split_fileid;
+};
+
+static enum mds_status stale_fixture_open(struct stale_fixture *fixture)
+{
+    struct mds_inode stale;
+    enum mds_status st;
+
+    memset(fixture, 0, sizeof(*fixture));
+    fixture->cat = open_test_db();
+    if (fixture->cat == NULL) {
+        return MDS_ERR_IO;
+    }
+    st = mds_cat_ns_create(fixture->cat, NULL, MDS_FILEID_ROOT, "split",
+                           MDS_FTYPE_DIR, 0777, 0, 0, NULL, &stale);
+    if (st != MDS_OK) {
+        return st;
+    }
+    fixture->split_fileid = stale.fileid;
+    if (inode_cache_init(64, &fixture->icache) != 0 ||
+        dirent_cache_init(64, 5000, &fixture->dcache) != 0) {
+        return MDS_ERR_NOMEM;
+    }
+    (void)inode_cache_put(fixture->icache, &stale);
+    (void)dirent_cache_put(fixture->dcache, MDS_FILEID_ROOT, "split",
+                           stale.fileid, (uint8_t)MDS_FTYPE_DIR);
+    st = referral_ensure_junction(fixture->cat, MDS_FILEID_ROOT, "split", 3);
+    if (st != MDS_OK) {
+        return st;
+    }
+    st = subtree_map_init(NULL, NULL, 1, "localhost", NULL, &fixture->smap);
+    if (st != MDS_OK) {
+        return st;
+    }
+    return subtree_map_add(fixture->smap, "/split", 3, "10.10.10.53",
+                           SUBTREE_ACTIVE, 1);
+}
+
+static void stale_fixture_close(struct stale_fixture *fixture)
+{
+    if (fixture->smap != NULL) {
+        subtree_map_destroy(fixture->smap);
+    }
+    if (fixture->dcache != NULL) {
+        dirent_cache_destroy(fixture->dcache);
+    }
+    if (fixture->icache != NULL) {
+        inode_cache_destroy(fixture->icache);
+    }
+    if (fixture->cat != NULL) {
+        mds_catalogue_close(fixture->cat);
+    }
+    cleanup_db();
+}
+
+static void stale_fixture_compound(const struct stale_fixture *fixture,
+                                   struct compound_data *cd)
+{
+    compound_init(cd);
+    cd->cat = fixture->cat;
+    cd->smap = fixture->smap;
+    cd->icache = fixture->icache;
+    cd->dcache = fixture->dcache;
+    cd->mds_id = 1;
+}
+
+static void test_lookup_cached_dir_rereads_junction(void)
+{
+    fprintf(stdout, "  test_lookup_cached_dir_rereads_junction: ");
+    fflush(stdout);
+
+    struct stale_fixture fixture;
+    enum mds_status st = stale_fixture_open(&fixture);
+    if (st != MDS_OK) {
+        stale_fixture_close(&fixture);
+    }
+    ASSERT_EQ(st, MDS_OK);
+
+    struct compound_data cd;
+    stale_fixture_compound(&fixture, &cd);
+    struct nfs4_op ops[2];
+    struct nfs4_result results[2];
+    memset(results, 0, sizeof(results));
+    ops[0] = mk_putrootfh();
+    ops[1] = mk_lookup("split");
+
+    getattr_counter_start(fixture.cat, fixture.split_fileid);
+    uint32_t done = compound_process(&cd, ops, results, 2);
+    int hits = getattr_counter_hits;
+    getattr_counter_stop(fixture.cat);
+    stale_fixture_close(&fixture);
+
+    ASSERT_EQ(done, 2);
+    /* The cached copy says "plain directory"; the catalogue says
+     * junction.  The fallback read must win. */
+    ASSERT_EQ(results[1].status, NFS4ERR_MOVED);
+    ASSERT_EQ(hits, 1);
+    PASS();
+}
+
+static void test_getattr_cached_dir_rereads_junction(void)
+{
+    fprintf(stdout, "  test_getattr_cached_dir_rereads_junction: ");
+    fflush(stdout);
+
+    struct stale_fixture fixture;
+    enum mds_status st = stale_fixture_open(&fixture);
+    if (st != MDS_OK) {
+        stale_fixture_close(&fixture);
+    }
+    ASSERT_EQ(st, MDS_OK);
+
+    /* The Linux referral-discovery compound: LOOKUP skips its own
+     * junction test, and GETATTR(fs_locations) must still report the
+     * referral although the held inode came from the stale caches. */
+    struct compound_data cd;
+    stale_fixture_compound(&fixture, &cd);
+    struct nfs4_op ops[3];
+    struct nfs4_result results[3];
+    memset(results, 0, sizeof(results));
+    ops[0] = mk_putrootfh();
+    ops[1] = mk_lookup("split");
+    ops[2] = mk_getattr_fs_locations();
+
+    uint32_t done = compound_process(&cd, ops, results, 3);
+    stale_fixture_close(&fixture);
+
+    ASSERT_EQ(done, 3);
+    ASSERT_EQ(results[1].status, NFS4_OK);
+    ASSERT_EQ(results[2].status, NFS4_OK);
+    ASSERT_TRUE(results[2].res.getattr.has_referral);
+    ASSERT_EQ(results[2].res.getattr.referral_owner_mds_id, 3u);
     PASS();
 }
 
@@ -630,6 +997,12 @@ int main(void)
     test_lookup_junction_returns_moved();
     test_lookup_junction_getattr_fs_locations();
     test_referral_ensure_junction_upgrades_plain_dir();
+    test_referral_inode_is_junction_pure();
+    test_lookup_file_skips_junction_read();
+    test_lookup_fresh_dir_skips_junction_read();
+    test_lookup_fresh_junction_moved_without_reread();
+    test_lookup_cached_dir_rereads_junction();
+    test_getattr_cached_dir_rereads_junction();
     test_rename_cross_subtree_local_to_remote_fastpath();
     test_rename_cross_subtree_membership();
 
