@@ -69,6 +69,34 @@ static bool compound_next_op_requests_fs_locations(const struct compound_data *c
            nfs4_bitmap_test(next->arg.getattr.requested, FATTR4_FS_LOCATIONS);
 }
 
+/*
+ * Junction test for an inode the op already holds (@inode, read for
+ * @fileid).  A junction is a directory with the sticky bit set
+ * (referral.c).
+ *
+ * An inode's type never changes, so a non-directory is never a junction
+ * and needs no catalogue read.  For a directory the held mode is used
+ * only when this request read that inode version from the catalogue
+ * itself, which makes the answer as fresh as the re-read it replaces;
+ * otherwise (for example an inode served by the cross-request inode
+ * cache) the inode is read again from the catalogue, as before.
+ *
+ * Returns 1 for a junction, 0 for not a junction, -1 on catalogue error.
+ */
+static int compound_held_inode_is_junction(struct compound_data *cd,
+					   uint64_t fileid,
+					   const struct mds_inode *inode)
+{
+	if (inode->type != MDS_FTYPE_DIR) {
+		return 0;
+	}
+	if (inode->fileid == fileid &&
+	    compound_inode_read_this_request(cd, inode)) {
+		return referral_inode_is_junction(inode) ? 1 : 0;
+	}
+	return referral_is_junction(cd->cat, fileid);
+}
+
 
 /* NOLINTNEXTLINE(readability-function-cognitive-complexity) */
 enum nfs4_status op_access(struct compound_data *cd,
@@ -576,8 +604,8 @@ enum nfs4_status op_lookup(struct compound_data *cd,
 	 * clients referral-loop). */
 	if (cd->smap != NULL &&
 	    !compound_next_op_requests_fs_locations(cd)) {
-		int is_junction = referral_is_junction(
-			cd->cat, child.fileid);
+		int is_junction = compound_held_inode_is_junction(
+			cd, child.fileid, &child);
 
 		if (is_junction < 0) {
 			return NFS4ERR_IO;
@@ -890,13 +918,16 @@ enum nfs4_status op_getattr(struct compound_data *cd,
 		}
 	}
 
-	/* Junction referral: only directories can be junctions.
-	 * Skip the NDB lookup entirely for regular files. */
+	/* Junction referral: only directories can be junctions, and the
+	 * answer is only used when there is a subtree map.  The held inode
+	 * is reused when this request read it from the catalogue (see
+	 * compound_held_inode_is_junction). */
 	{
 		int is_jct = 0;
-		if (res->res.getattr.inode.type == MDS_FTYPE_DIR) {
-			is_jct = referral_is_junction(cd->cat,
-						     cd->current_fh.fileid);
+		if (cd->smap != NULL) {
+			is_jct = compound_held_inode_is_junction(cd,
+				cd->current_fh.fileid,
+				&res->res.getattr.inode);
 		}
 	if (cd->smap != NULL && is_jct == 1) {
 		char jpath[MDS_MAX_PATH];

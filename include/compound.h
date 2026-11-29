@@ -1928,6 +1928,18 @@ struct layout_recall     *lr;
 	bool                      saved_inode_valid;
 
 	/*
+	 * Fileid and change counter of the last inode THIS request read
+	 * from the catalogue itself (not from the cross-request inode
+	 * cache).  An op may reuse attributes it already holds instead of
+	 * reading them again only when they match this record -- see
+	 * compound_inode_read_this_request().  fileid 0 = none.  Cleared
+	 * by compound_inode_invalidate(); zeroed by compound_init() like
+	 * its neighbours.
+	 */
+	uint64_t                  catalogue_read_fileid;
+	uint64_t                  catalogue_read_change;
+
+	/*
 	 * Recently-created stripe cache.
 	 *
 	 * When OPEN(CREATE) creates a file with a pre-allocated stripe,

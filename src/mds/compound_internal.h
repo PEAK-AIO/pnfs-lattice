@@ -133,6 +133,19 @@ enum mds_status compound_inode_get(struct compound_data *cd,
 void compound_inode_invalidate(struct compound_data *cd, uint64_t fileid);
 
 /**
+ * Was @a inode read from the catalogue by this request?
+ *
+ * True only when @a inode's fileid and change counter match the last
+ * inode this request read from the catalogue itself, so its attributes
+ * are as fresh as a new catalogue read made at that point of the
+ * request.  Inodes served from the cross-request inode cache (or
+ * changed by an overlay) never match, and neither does an inode whose
+ * snapshot was invalidated after the read.
+ */
+bool compound_inode_read_this_request(const struct compound_data *cd,
+				      const struct mds_inode *inode);
+
+/**
  * Compound-local LOOKUP: parent check via snapshot, then local
  * dirent/inode reads from the active namespace backend.
  *

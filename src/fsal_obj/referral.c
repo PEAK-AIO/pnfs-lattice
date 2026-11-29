@@ -54,10 +54,13 @@ int referral_is_junction(struct mds_catalogue *cat, uint64_t fileid)
     if (st != MDS_OK) {
         return (st == MDS_ERR_NOTFOUND) ? 0 : -1;
     }
-    if (inode.type != MDS_FTYPE_DIR) {
-        return 0;
-    }
-    return (inode.mode & S_ISVTX) ? 1 : 0;
+    return referral_inode_is_junction(&inode) ? 1 : 0;
+}
+
+bool referral_inode_is_junction(const struct mds_inode *inode)
+{
+    return inode != NULL && inode->type == MDS_FTYPE_DIR &&
+           (inode->mode & S_ISVTX) != 0;
 }
 
 /**
