@@ -12,6 +12,8 @@
 #include <string.h>
 #include <errno.h>
 #include <ctype.h>
+#include <sched.h>
+#include <unistd.h>
 
 #include "pnfs_mds.h"
 #include "catalogue_backend_names.h"
@@ -21,6 +23,10 @@
 
 /* Buffer for the "(known: a, b, c)" suffix of backend diagnostics. */
 #define CFG_BACKEND_NAMES_MAX 128
+
+/* Largest automatic ndb_conn_pool_size: the parser's upper bound and the
+ * RonDB shim's NDB_CONN_POOL_MAX (see mds_config_ndb_pool_auto). */
+#define NDB_POOL_AUTO_MAX 64
 
 /* -----------------------------------------------------------------------
  * Workload tuning profiles
@@ -168,6 +174,62 @@ static void apply_profile(struct mds_config *cfg,
     }
     cfg->workload_profile = p->id;
     cfg->tuning_set |= p->sets;
+}
+
+/*
+ * Automatic ndb_conn_pool_size (the key absent).
+ *
+ * Synchronous catalogue path (ndb_async_writes = false, the default):
+ * every thread has its own Ndb object, and several Ndb objects share one
+ * cluster connection, so workers do not need a connection each.  Each
+ * connection adds its own NDB API receive and send threads to the MDS.
+ * On the 8-vCPU lab hosts (RonDB data nodes on the same hosts), 8
+ * connections per MDS gave higher CREATE, STAT and REMOVE rates than 16,
+ * 32 or 64.  So the pool is one connection per worker but no more than
+ * one per CPU the MDS may run on; a host with at least as many CPUs as
+ * workers keeps one connection per worker, as before.  Only 8-CPU hosts
+ * were measured.
+ *
+ * Async batch pipeline (ndb_async_writes = true): each connection has one
+ * shared Ndb object that takes only a few concurrent transactions (the
+ * Ndb::init() default; see B2 in docs/perf-wave7-mutation-design.md), so
+ * it keeps one connection per worker, as before.
+ *
+ * Never more than NDB_POOL_AUTO_MAX.  An explicit ndb_conn_pool_size
+ * (1..64) always wins over this.
+ */
+uint32_t mds_config_ndb_pool_auto(uint32_t worker_threads,
+                                  uint32_t usable_cpus, bool async_writes)
+{
+    uint32_t pool = (worker_threads == 0) ? 4U : worker_threads;
+
+    if (!async_writes && usable_cpus > 0 && pool > usable_cpus) {
+        pool = usable_cpus;
+    }
+    if (pool > NDB_POOL_AUTO_MAX) {
+        pool = NDB_POOL_AUTO_MAX;
+    }
+    return pool;
+}
+
+uint32_t mds_usable_cpus(void)
+{
+    cpu_set_t mask;
+    long online;
+
+    CPU_ZERO(&mask);
+    if (sched_getaffinity(0, sizeof(mask), &mask) == 0) {
+        int count = CPU_COUNT(&mask);
+
+        if (count > 0) {
+            return (uint32_t)count;
+        }
+    }
+    online = sysconf(_SC_NPROCESSORS_ONLN);
+    if (online > 0 && (unsigned long)online <= UINT32_MAX) {
+        return (uint32_t)online;
+    }
+    return 0;
 }
 
 static char *strip_whitespace(char *s)
@@ -1606,19 +1668,14 @@ enum mds_status mds_config_load(const char *path, struct mds_config *cfg)
         }
     }
 
-    /* Auto-size NDB connection pool to match worker_threads when not
-     * explicitly set.  RonDB catalogue dispatch is now concurrent
-     * (no single-writer serialization), so each worker thread may
-     * need its own NDB connection under peak load.  Capped at
-     * NDB_CONN_POOL_MAX (64) in the shim.
-     *
-     * Override with ndb_conn_pool_size=N in mds.conf.
+    /* Auto-size the NDB connection pool when ndb_conn_pool_size is not
+     * set: see mds_config_ndb_pool_auto().  Override with
+     * ndb_conn_pool_size=N in mds.conf.
      * For multi-MDS clusters, ensure RonDB config.ini has enough
      * [api] slots: total = num_MDS x ndb_conn_pool_size. */
     if (cfg->ndb_conn_pool_size == 0) {
-        uint32_t wt = cfg->worker_threads;
-        if (wt == 0) { wt = 4; }
-        cfg->ndb_conn_pool_size = (wt <= 64) ? wt : 64;
+        cfg->ndb_conn_pool_size = mds_config_ndb_pool_auto(
+            cfg->worker_threads, mds_usable_cpus(), cfg->ndb_async_writes);
     }
 
     return MDS_OK;

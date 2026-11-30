@@ -505,7 +505,9 @@ Key optimisations:
 - **Per-thread fileid pools** — `_Thread_local` batch alloc, zero contention
 - **Fused LOOKUP** — dirent + inode read in 1 NDB transaction
 - **Fused REMOVE reads** — 3 NDB transactions → 2
-- **NDB connection pool** — auto-sized to worker_threads (tunable to 32)
+- **NDB connection pool** — auto-sized to
+  `min(worker_threads, usable CPUs, 64)` (tunable 1..64 with
+  `ndb_conn_pool_size`)
 - **NDB transaction retry** — 3 attempts with backoff for transient errors
 - **Inode cache warmup** — CREATE populates cache for immediate GETATTR
 - **Striped inode cache** — 16-stripe LRU (per-stripe mutex), off by

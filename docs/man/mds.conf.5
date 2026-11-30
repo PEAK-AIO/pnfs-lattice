@@ -309,8 +309,18 @@ Enable image-vs-authority compare reads.
 .IR uint ,
 range
 .I "1..64"
-(default: auto-sized from worker count).
+(default: auto,
+.IR "min(worker_threads, usable CPUs, 64)" ,
+or
+.I "min(worker_threads, 64)"
+with
+.BR ndb_async_writes ).
 NDB connections per MDS.
+Usable CPUs are those in the CPU affinity mask of the MDS
+(taskset, cpusets, systemd CPUAffinity=);
+a cgroup CPU quota is not counted.
+An explicit value always wins.
+Each connection uses one RonDB [api] slot.
 .TP
 .B ndb_async_writes
 .I bool

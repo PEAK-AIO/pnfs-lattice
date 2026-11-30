@@ -151,7 +151,10 @@ See `docs/architecture.md §17` for the full ~70 config keys.
 
 **"No free node id" on RonDB connect:**
 Increase `[api]` slots in RonDB `config.ini`. Each MDS uses
-`ndb_conn_pool_size` API slots (default: `min(worker_threads, 8)`).
+`ndb_conn_pool_size` API slots (default:
+`min(worker_threads, usable CPUs, 64)`, or `min(worker_threads, 64)`
+with `ndb_async_writes = true`). Set `ndb_conn_pool_size` explicitly to
+fix the number.
 
 **Mount hangs:**
 Check MDS is listening: `ss -tlnp | grep 2049`. Check logs:
