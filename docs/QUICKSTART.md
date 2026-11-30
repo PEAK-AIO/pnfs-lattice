@@ -140,7 +140,7 @@ lab host.
 |-----|---------|-------------|
 | `catalogue_backend` | `rondb` | Backend: `rondb` (only supported backend) |
 | `catalogue_backend_conf` | — | Path to `rondb.conf` |
-| `worker_threads` | `nproc` | RPC worker thread count |
+| `worker_threads` | 16 | RPC worker thread count |
 | `inode_cache_size` | 32768 | LRU inode cache entries |
 | `grace_period_sec` | 90 | Grace period (0 for testing) |
 | `nconnect` | — | Set on NFS client mount: `-o nconnect=8` or `=16` |
