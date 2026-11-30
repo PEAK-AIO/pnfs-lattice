@@ -1301,6 +1301,36 @@ struct mds_config {
  */
 enum mds_status mds_config_load(const char *path, struct mds_config *cfg);
 
+/**
+ * @brief Number of CPUs this process may run on.
+ *
+ * The CPU count of the calling thread's affinity mask, which at start-up
+ * is the process's (so taskset, cpusets and systemd CPUAffinity= are
+ * honoured), or the online CPU count when the mask cannot be read.  A
+ * CPU quota (cgroup cpu.max) is not seen.  Used by mds_config_load();
+ * exposed for unit tests.
+ *
+ * @return The CPU count, or 0 when it cannot be determined.
+ */
+uint32_t mds_usable_cpus(void);
+
+/**
+ * @brief The automatic ndb_conn_pool_size, used when the key is not set.
+ *
+ * One NDB connection per worker thread, but on the default synchronous
+ * catalogue path no more than one per usable CPU, and never more than 64.
+ * With ndb_async_writes on, the CPU limit does not apply.  Used by
+ * mds_config_load(); exposed for unit tests.
+ *
+ * @param worker_threads  Worker thread count (0 is treated as 4).
+ * @param usable_cpus     CPUs the MDS may run on (0 = unknown, no CPU
+ *                        limit).
+ * @param async_writes    Whether ndb_async_writes is on.
+ * @return The pool size, 1..64.
+ */
+uint32_t mds_config_ndb_pool_auto(uint32_t worker_threads,
+                                  uint32_t usable_cpus, bool async_writes);
+
 
 /* -----------------------------------------------------------------------
  * Logging

@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sched.h>
 #include <unistd.h>
 
 #include "pnfs_mds.h"
@@ -398,6 +399,119 @@ static void test_admin_allowed_hosts_overflow(void)
 }
 
 /* -------------------------------------------------------------------
+ * NDB connection pool size
+ * ------------------------------------------------------------------- */
+
+/* Load @ini and return the resulting ndb_conn_pool_size, or -1 when the
+ * file cannot be written or parsed. */
+static int pool_size_for(const char *ini)
+{
+    char path[128];
+    struct mds_config cfg;
+    enum mds_status st;
+
+    if (write_tmp_ini(ini, path) != 0) {
+        return -1;
+    }
+    st = mds_config_load(path, &cfg);
+    unlink(path);
+    return (st == MDS_OK) ? (int)cfg.ndb_conn_pool_size : -1;
+}
+
+/* The automatic rule with fixed inputs, so the result does not depend
+ * on the CPUs of the machine running the test. */
+static void test_ndb_conn_pool_auto_rule(void)
+{
+    /* Synchronous path: one per worker, at most one per usable CPU. */
+    ASSERT_EQ((int)mds_config_ndb_pool_auto(16, 8, false), 8);
+    ASSERT_EQ((int)mds_config_ndb_pool_auto(64, 8, false), 8);
+    ASSERT_EQ((int)mds_config_ndb_pool_auto(4, 8, false), 4);
+    ASSERT_EQ((int)mds_config_ndb_pool_auto(16, 1, false), 1);
+    ASSERT_EQ((int)mds_config_ndb_pool_auto(16, 64, false), 16);
+    ASSERT_EQ((int)mds_config_ndb_pool_auto(64, 64, false), 64);
+    ASSERT_EQ((int)mds_config_ndb_pool_auto(64, 32, false), 32);
+    ASSERT_EQ((int)mds_config_ndb_pool_auto(128, 256, false), 64);
+    /* CPU count unknown (0): no CPU limit, still at most 64. */
+    ASSERT_EQ((int)mds_config_ndb_pool_auto(16, 0, false), 16);
+    ASSERT_EQ((int)mds_config_ndb_pool_auto(128, 0, false), 64);
+    /* worker_threads 0 is treated as 4. */
+    ASSERT_EQ((int)mds_config_ndb_pool_auto(0, 8, false), 4);
+    ASSERT_EQ((int)mds_config_ndb_pool_auto(0, 2, false), 2);
+    /* ndb_async_writes: one per worker whatever the CPUs, at most 64. */
+    ASSERT_EQ((int)mds_config_ndb_pool_auto(32, 8, true), 32);
+    ASSERT_EQ((int)mds_config_ndb_pool_auto(128, 8, true), 64);
+    ASSERT_EQ((int)mds_config_ndb_pool_auto(0, 1, true), 4);
+}
+
+/* Through mds_config_load(): without ndb_conn_pool_size the pool is the
+ * automatic rule for this process's usable CPUs; an explicit value in
+ * 1..64 always wins; an out-of-range value is ignored. */
+static void test_ndb_conn_pool_config(void)
+{
+    uint32_t cpus = mds_usable_cpus();
+    int auto_w16 = (int)mds_config_ndb_pool_auto(16, cpus, false);
+    int auto_w32 = (int)mds_config_ndb_pool_auto(32, cpus, false);
+    int auto_w64 = (int)mds_config_ndb_pool_auto(64, cpus, false);
+
+    ASSERT_TRUE(cpus > 0);
+    ASSERT_EQ(pool_size_for(""), auto_w16);              /* 16 workers */
+    ASSERT_EQ(pool_size_for("worker_threads = 64\n"), auto_w64);
+    ASSERT_EQ(pool_size_for("workload_profile = hpc\n"), auto_w32);
+    ASSERT_EQ(pool_size_for("worker_threads = 32\n"
+                            "ndb_async_writes = true\n"), 32);
+    ASSERT_EQ(pool_size_for("ndb_async_writes = true\n"
+                            "worker_threads = 4\n"), 4);
+
+    /* An explicit value in 1..64 always wins. */
+    ASSERT_EQ(pool_size_for("worker_threads = 64\n"
+                            "ndb_conn_pool_size = 32\n"), 32);
+    ASSERT_EQ(pool_size_for("worker_threads = 4\n"
+                            "ndb_conn_pool_size = 16\n"), 16);
+    ASSERT_EQ(pool_size_for("ndb_conn_pool_size = 1\n"), 1);
+    ASSERT_EQ(pool_size_for("ndb_conn_pool_size = 64\n"), 64);
+
+    /* Out of range: ignored, so the automatic size is used. */
+    ASSERT_EQ(pool_size_for("worker_threads = 64\n"
+                            "ndb_conn_pool_size = 65\n"), auto_w64);
+    ASSERT_EQ(pool_size_for("worker_threads = 64\n"
+                            "ndb_conn_pool_size = 0\n"), auto_w64);
+}
+
+/* mds_usable_cpus() follows the affinity mask (taskset, cpusets,
+ * systemd CPUAffinity=), and so does the automatic pool. */
+static void test_ndb_conn_pool_follows_affinity(void)
+{
+    cpu_set_t saved;
+    cpu_set_t one;
+    size_t first = CPU_SETSIZE;
+    int cpus_one;
+    int pool_one;
+
+    CPU_ZERO(&saved);
+    ASSERT_EQ(sched_getaffinity(0, sizeof(saved), &saved), 0);
+    ASSERT_EQ((int)mds_usable_cpus(), CPU_COUNT(&saved));
+    for (size_t cpu = 0; cpu < CPU_SETSIZE; cpu++) {
+        if (CPU_ISSET(cpu, &saved)) {
+            first = cpu;
+            break;
+        }
+    }
+    ASSERT_TRUE(first < CPU_SETSIZE);
+
+    /* Run on one CPU, take the readings, and restore the mask before
+     * any check so a failure cannot affect later tests. */
+    CPU_ZERO(&one);
+    CPU_SET(first, &one);
+    ASSERT_EQ(sched_setaffinity(0, sizeof(one), &one), 0);
+    cpus_one = (int)mds_usable_cpus();
+    pool_one = pool_size_for("");                       /* 16 workers */
+    ASSERT_EQ(sched_setaffinity(0, sizeof(saved), &saved), 0);
+
+    ASSERT_EQ(cpus_one, 1);
+    ASSERT_EQ(pool_one, 1);
+}
+
+/* -------------------------------------------------------------------
  * Logging keys
  * ------------------------------------------------------------------- */
 
@@ -483,6 +597,11 @@ int main(void)
     RUN_TEST(test_admin_allowed_hosts_default_empty);
     RUN_TEST(test_admin_allowed_hosts_parse);
     RUN_TEST(test_admin_allowed_hosts_overflow);
+
+    /* NDB connection pool size. */
+    RUN_TEST(test_ndb_conn_pool_auto_rule);
+    RUN_TEST(test_ndb_conn_pool_config);
+    RUN_TEST(test_ndb_conn_pool_follows_affinity);
 
     /* Logging keys. */
     RUN_TEST(test_log_defaults);

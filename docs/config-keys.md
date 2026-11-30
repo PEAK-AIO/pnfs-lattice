@@ -38,7 +38,7 @@ are logged as `WARN:` and the default is kept.
 - `catalog_replay_snapshot_path`
 - `catalog_replay_rebuild_on_start`
 - `catalog_delta_log_path`
-- `ndb_conn_pool_size` — NDB connections per MDS (1..64).  Default: auto.
+- `ndb_conn_pool_size` — NDB connections per MDS (1..64).  Default: auto, `min(worker_threads, usable CPUs, 64)`, where usable CPUs are those in the MDS's CPU affinity mask (taskset, cpusets, systemd `CPUAffinity=`; a cgroup CPU quota is not counted); with `ndb_async_writes = true`, `min(worker_threads, 64)`.  An explicit value always wins.  The startup log reports the count (`RonDB connection pool: N connection(s)`).  Each connection uses one RonDB `[api]` slot, so a cluster needs `num_MDS × ndb_conn_pool_size` slots plus slots for tools; set the key explicitly when the slot count must not depend on the host.
 - `ndb_async_writes` — bool; use async NDB batch path.  Default: false.
 - `transient_state_cache` — bool; skip NDB write-through for open/layout state (in-memory only, single-MDS lab use).  Default: false.
 ## Replication / failover
