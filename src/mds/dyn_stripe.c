@@ -54,6 +54,7 @@ struct recent_entry {
     uint64_t clientid;
     uint64_t fileid;
     uint32_t region;
+    uint64_t grant_offset;
     uint64_t stamp_ns;
 };
 
@@ -867,6 +868,21 @@ static enum mds_status create_slot_object(struct dyn_stripe_ctx *ctx,
  * 4. The claim
  * ----------------------------------------------------------------------- */
 
+/* Lower regions being claimed on this head right now (a streaming
+ * escalation queues several at once): give each a bounded chance to
+ * publish first, so this claim reuses their slots instead of creating
+ * a parallel set of objects.  Waits are one-directional (only lower
+ * regions), so claims never wait on each other in a cycle. */
+static void wait_lower_inflight(struct dyn_stripe_ctx *ctx, uint64_t fileid,
+                                uint32_t region)
+{
+    uint32_t k;
+
+    for (k = 1; k < region; k++) {
+        (void)inflight_wait(ctx, fileid, k, ctx->ahead_wait_ms);
+    }
+}
+
 /* Slots a published record of another region already created: a
  * later region reuses slot s of any published region that has it. */
 static void reuse_from_published(struct dyn_stripe_ctx *ctx,
@@ -1139,6 +1155,7 @@ static enum mds_status claim_region(struct dyn_stripe_ctx *ctx,
         st = claim_size(ctx, inode, background, rec->start, &size);
     }
     if (st == MDS_OK) {
+        wait_lower_inflight(ctx, inode->fileid, region);
         reuse_from_published(ctx, geom, inode->fileid, region, rec, have);
         st = placement(ctx, slot0.ds_id, rec->width, slot_ds);
     }
@@ -1289,18 +1306,20 @@ enum mds_status dyn_stripe_region_get(struct dyn_stripe_ctx *ctx,
  * ----------------------------------------------------------------------- */
 
 static uint32_t recent_index(uint64_t clientid, uint64_t fileid,
-                             uint32_t region)
+                             uint32_t region, uint64_t grant_offset)
 {
     uint64_t h = clientid * 0x9E3779B97F4A7C15ULL;
 
     h ^= fileid * 0xBF58476D1CE4E5B9ULL;
     h ^= (uint64_t)region << 40;
+    h ^= grant_offset * 0x94D049BB133111EBULL;
     h ^= h >> 29;
     return (uint32_t)(h & (DYN_RECENT_SLOTS - 1U));
 }
 
 bool dyn_stripe_grant_recent(struct dyn_stripe_ctx *ctx, uint64_t clientid,
-                             uint64_t fileid, uint32_t region)
+                             uint64_t fileid, uint32_t region,
+                             uint64_t grant_offset)
 {
     const struct recent_entry *e;
     bool recent = false;
@@ -1308,10 +1327,10 @@ bool dyn_stripe_grant_recent(struct dyn_stripe_ctx *ctx, uint64_t clientid,
     if (ctx == NULL || ctx->recent_ttl_ms == 0U) {
         return false;
     }
-    e = &ctx->recent[recent_index(clientid, fileid, region)];
+    e = &ctx->recent[recent_index(clientid, fileid, region, grant_offset)];
     pthread_mutex_lock(&ctx->recent_lock);
     if (e->clientid == clientid && e->fileid == fileid && e->region == region &&
-        e->stamp_ns != 0U &&
+        e->grant_offset == grant_offset && e->stamp_ns != 0U &&
         now_ns() - e->stamp_ns < (uint64_t)ctx->recent_ttl_ms * 1000000ULL) {
         recent = true;
     }
@@ -1323,18 +1342,20 @@ bool dyn_stripe_grant_recent(struct dyn_stripe_ctx *ctx, uint64_t clientid,
 }
 
 void dyn_stripe_grant_note(struct dyn_stripe_ctx *ctx, uint64_t clientid,
-                           uint64_t fileid, uint32_t region)
+                           uint64_t fileid, uint32_t region,
+                           uint64_t grant_offset)
 {
     struct recent_entry *e;
 
     if (ctx == NULL || ctx->recent_ttl_ms == 0U) {
         return;
     }
-    e = &ctx->recent[recent_index(clientid, fileid, region)];
+    e = &ctx->recent[recent_index(clientid, fileid, region, grant_offset)];
     pthread_mutex_lock(&ctx->recent_lock);
     e->clientid = clientid;
     e->fileid = fileid;
     e->region = region;
+    e->grant_offset = grant_offset;
     e->stamp_ns = now_ns();
     pthread_mutex_unlock(&ctx->recent_lock);
 }

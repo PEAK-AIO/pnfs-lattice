@@ -114,15 +114,18 @@ enum mds_status dyn_stripe_region_get(struct dyn_stripe_ctx *ctx,
 
 /**
  * Duplicate-grant guard (the LAYOUTGET storm of many waiting threads
- * on one client): true when this client was answered for this region
- * within the configured window, in which case the caller should
- * answer NFS4ERR_DELAY instead of minting another identical segment.
+ * on one client): true when this client was answered with exactly this
+ * segment (region and grant offset -- a region's lead split is two
+ * different segments) within the configured window, in which case the
+ * caller should answer NFS4ERR_DELAY instead of minting it again.
  * dyn_stripe_grant_note() records an answer.
  */
 bool dyn_stripe_grant_recent(struct dyn_stripe_ctx *ctx, uint64_t clientid,
-                             uint64_t fileid, uint32_t region);
+                             uint64_t fileid, uint32_t region,
+                             uint64_t grant_offset);
 void dyn_stripe_grant_note(struct dyn_stripe_ctx *ctx, uint64_t clientid,
-                           uint64_t fileid, uint32_t region);
+                           uint64_t fileid, uint32_t region,
+                           uint64_t grant_offset);
 
 /**
  * Ahead-of-need hooks.  A region-0 RW grant that reaches the hint

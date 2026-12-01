@@ -1139,7 +1139,7 @@ static enum nfs4_status layoutget_dyn_region(
 		return NFS4ERR_LAYOUTUNAVAILABLE;
 	}
 	if (dyn_stripe_grant_recent(cd->dyn, cd->clientid, inode->fileid,
-				    region)) {
+				    region, grant_offset)) {
 		return NFS4ERR_DELAY;
 	}
 	st = dyn_stripe_region_get(cd->dyn, inode, geom, region, true, &rec);
@@ -1188,7 +1188,8 @@ static enum nfs4_status layoutget_dyn_region(
 		dyn_stripe_ahead(cd->dyn, inode, geom, region, grant_offset,
 				 grant_length);
 	}
-	dyn_stripe_grant_note(cd->dyn, cd->clientid, inode->fileid, region);
+	dyn_stripe_grant_note(cd->dyn, cd->clientid, inode->fileid, region,
+			      grant_offset);
 	*entries_out = entries;
 	return NFS4_OK;
 }
