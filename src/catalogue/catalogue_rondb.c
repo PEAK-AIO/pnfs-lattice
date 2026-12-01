@@ -736,6 +736,27 @@ static void rondb_create_build_child(struct mds_inode *child,
 	if (pop->stripe_count > 0 && pop->stripe_buf_len <= 8) {
 		child->flags |= MDS_IFLAG_DS_PENDING;
 	}
+	/*
+	 * v9: a popped 1x1 entry with a captured handle is persisted
+	 * INLINE on the inode row by the shim (rondb_inode_try_inline_stripe,
+	 * same rule as here).  Reflect it on the child handed back to the
+	 * caller too: op_open seeds the per-compound and global inode caches
+	 * with this struct, and a copy without MDS_IFLAG_INLINE_STRIPE made
+	 * the next LAYOUTGET miss the inline fast path and, on a still-empty
+	 * file, take the placement fallback -- a second object on another DS
+	 * plus a stripe-map row that disagrees with the inline entry.
+	 */
+	if (pop->stripe_count == 1U && pop->entry.ds_id < 65536U &&
+	    pop->entry.nfs_fh_len > 0U &&
+	    pop->entry.nfs_fh_len <= MDS_NFS_FH_MAX) {
+		child->flags |= MDS_IFLAG_INLINE_STRIPE;
+		child->stripe_count = 1;
+		child->mirror_count = 1;
+		child->stripe_unit = 65536U;
+		child->inline_ds_id = pop->entry.ds_id;
+		child->inline_fh_len = pop->entry.nfs_fh_len;
+		memcpy(child->inline_fh, pop->entry.nfs_fh, pop->entry.nfs_fh_len);
+	}
 }
 
 static enum mds_status catalogue_rondb_ns_create(
