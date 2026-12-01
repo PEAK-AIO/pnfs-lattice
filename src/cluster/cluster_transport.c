@@ -4149,8 +4149,11 @@ static void handle_ds_add_admin(const struct cluster_server *srv,
                                 int conn_fd,
                                 const uint8_t *payload, uint32_t plen)
 {
-    /* ds_id(4) tier(4) total(8) used(8) port(2) addr_len(2) addr */
-    if (srv->cq == NULL || plen < 28) {
+    /* ds_id(4) tier(4) total(8) used(8) port(2) addr_len(2) addr.
+     * Like set-state / remove below, the direct-catalogue (RonDB, no
+     * commit queue) path is served too; the dispatch at the end picks
+     * the queue when there is one. */
+    if ((srv->cq == NULL && srv->cat == NULL) || plen < 28) {
         send_status_resp(conn_fd, CT_MSG_DS_ADD_RESP, MDS_ERR_INVAL);
         return;
     }
