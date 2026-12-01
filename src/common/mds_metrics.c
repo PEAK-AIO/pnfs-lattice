@@ -36,6 +36,40 @@ void mds_metrics_set_rpc_threadpool(struct threadpool *tp)
 }
 
 /*
+ * Optional extra section (mds_metrics_set_extra_renderer).  The context
+ * is published before the function pointer and read after it, so a
+ * renderer that observes the function also observes its context.
+ */
+static _Atomic(mds_metrics_extra_render_fn) g_metrics_extra_fn = NULL;
+static _Atomic(void *) g_metrics_extra_ctx = NULL;
+
+void mds_metrics_set_extra_renderer(mds_metrics_extra_render_fn fn, void *ctx)
+{
+    if (fn == NULL) {
+        atomic_store_explicit(&g_metrics_extra_fn, NULL, memory_order_release);
+        atomic_store_explicit(&g_metrics_extra_ctx, NULL, memory_order_release);
+        return;
+    }
+    atomic_store_explicit(&g_metrics_extra_ctx, ctx, memory_order_release);
+    atomic_store_explicit(&g_metrics_extra_fn, fn, memory_order_release);
+}
+
+/* Bytes appended by the extra renderer, 0 when none is registered,
+ * -1 on truncation. */
+static int render_extra(char *buf, size_t cap)
+{
+    mds_metrics_extra_render_fn fn;
+    void *ctx;
+
+    fn = atomic_load_explicit(&g_metrics_extra_fn, memory_order_acquire);
+    if (fn == NULL || buf == NULL || cap == 0) {
+        return 0;
+    }
+    ctx = atomic_load_explicit(&g_metrics_extra_ctx, memory_order_acquire);
+    return fn(ctx, buf, cap);
+}
+
+/*
  * Render the RPC dispatcher section.  Returns bytes appended or -1
  * on truncation.  Safe to call with no pool registered; emits 0
  * bytes in that case.
@@ -754,6 +788,14 @@ int mds_metrics_prometheus_v2(const struct mds_metrics_snapshot *snap,
      * bytes when unregistered, so community builds are unaffected.
      */
     extra = render_rpc_threadpool(buf + base, cap - (size_t)base);
+    if (extra < 0) {
+        return -1;
+    }
+    base += extra;
+
+    /* Registered subsystem section (mds_metrics_set_extra_renderer);
+     * 0 bytes when nothing is registered. */
+    extra = render_extra(buf + base, cap - (size_t)base);
     if (extra < 0) {
         return -1;
     }

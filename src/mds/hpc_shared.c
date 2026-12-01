@@ -19,6 +19,7 @@
 #include "ds_prealloc.h"        /* ds_prealloc_batch + struct */
 #include "hpc_shared.h"
 #include "migration.h"
+#include "dyn_stripe_geom.h"   /* dyn_flags_marked: no HPC switch on dyn files */
 
 /* Recognise a "true-like" value byte string per the documented set:
  * "1", "true", "yes", "on" (case-insensitive).  Empty value clears.
@@ -103,6 +104,14 @@ enum nfs4_status hpc_shared_xattr_apply(struct compound_data *cd,
     st = cat_getattr(cd, cd->current_fh.fileid, &inode);
     if (st != MDS_OK) {
         return mds_status_to_nfs4(st);
+    }
+
+    /* A dynamically striped file has an immutable geometry of its own
+     * (dyn_stripe_geom.h); it cannot become HPC-Shared.  Refuse rather
+     * than let two striping models claim one inode. */
+    if (want_set && inode.type == MDS_FTYPE_REG &&
+        dyn_flags_marked(inode.flags)) {
+        return NFS4ERR_INVAL;
     }
 
     old_flags = inode.flags;

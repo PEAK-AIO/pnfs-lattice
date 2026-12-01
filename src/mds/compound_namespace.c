@@ -41,6 +41,7 @@
 #include "layout_commit_aggregator.h"  /* Phase F of docs/hpc-nto1-plan.md */
 #include "layout_recall.h"  /* Mark Q5: recall layouts on truncate / unlink */
 #include "mds_op_metrics.h" /* Wave 6 T6.5: time the final-unlink recall */
+#include "dyn_stripe.h"     /* dynamic striping: final-unlink release */
 
 #define ACCESS4_READ    0x00000001
 #define ACCESS4_LOOKUP  0x00000002
@@ -1783,6 +1784,13 @@ void compound_orphan_finalize(struct compound_data *cd,
 	}
 	enqueue_gc_for_final_unlink(cd, ino->fileid, sm, sc, mc);
 
+	/* Dynamic striping: the region records are still readable here
+	 * (the inode row goes below), so the grown regions' objects are
+	 * released straight from them. */
+	if (cd->dyn != NULL && dyn_flags_marked(ino->flags)) {
+		dyn_stripe_unlinked(cd->dyn, ino, NULL);
+	}
+
 	/* Orphaned stripe side-table rows (non-inline only). */
 	if ((ino->flags & MDS_IFLAG_INLINE_STRIPE) == 0U) {
 		(void)mds_cat_stripe_map_del(cd->cat, NULL, ino->fileid);
@@ -1815,6 +1823,9 @@ struct op_remove_state {
 	uint32_t sm_su;
 	uint32_t sm_mc;
 	bool gc_folded;
+	/* Dynamic striping: the grown regions' objects, snapshotted
+	 * before the mutation (dyn_stripe.h); owned, cleared by op_remove. */
+	struct dyn_object_list dyn_objects;
 };
 
 /* Xattr namespace: REMOVE deletes an xattr. */
@@ -2015,6 +2026,18 @@ static enum nfs4_status op_remove_prepare_final_unlink(
 	}
 
 	/*
+	 * Dynamic striping: the grown regions' private objects are named
+	 * only by the region records, which the remove transaction may
+	 * purge with the inode.  Snapshot them now; op_remove_finish
+	 * queues their GC once the remove committed.  Best effort, like
+	 * the stripe-map prefetch above.
+	 */
+	if (cd->dyn != NULL && dyn_flags_marked(rs->child.flags)) {
+		(void)dyn_stripe_objects_snapshot(cd->dyn, &rs->child,
+						  &rs->dyn_objects);
+	}
+
+	/*
 	 * Free any in-memory delegation grants that were recorded
 	 * for this fileid by a prior op_open.  This is done before
 	 * cat_remove() for the same final-unlink invalidation
@@ -2063,8 +2086,11 @@ static enum op_remove_async_rc op_remove_try_async(
 	uint64_t rm_async_after = 0;
 	int rc;
 
+	/* Dynamically striped files keep the synchronous path: the
+	 * manifest drainer knows nothing of their region records. */
 	if (!(cd->rmf != NULL && rs->lookup_st == MDS_OK &&
 	      rs->final_data_unlink && rs->fileid != 0 && cd->ot != NULL &&
+	      !dyn_flags_marked(rs->child.flags) &&
 	      open_state_file_has_writers(cd->ot, rs->fileid) == 0 &&
 	      compound_parent_defer_ok(cd) &&
 	      parent_touch_prepare(cd->pt, cd->current_fh.fileid,
@@ -2252,6 +2278,13 @@ static void op_remove_finish(struct compound_data *cd,
 						    rs->sm_sc, rs->sm_mc);
 			rs->sm_entries = NULL;
 		}
+		/* Dynamic striping: release the grown regions' objects
+		 * from the pre-mutation snapshot (plus any record that
+		 * is still readable).  Best effort, like the GC above. */
+		if (cd->dyn != NULL && dyn_flags_marked(rs->child.flags)) {
+			dyn_stripe_unlinked(cd->dyn, &rs->child,
+					    &rs->dyn_objects);
+		}
 	}
 }
 
@@ -2307,16 +2340,19 @@ enum nfs4_status op_remove(struct compound_data *cd,
 	nst = op_remove_prepare_final_unlink(cd, &rs);
 	if (nst != NFS4_OK) {
 		free(rs.sm_entries);
+		dyn_stripe_objects_clear(&rs.dyn_objects);
 		return nst;
 	}
 	switch (op_remove_try_async(cd, op, res, &rs)) {
 	case REMOVE_ASYNC_ACKED:
 		free(rs.sm_entries);
+		dyn_stripe_objects_clear(&rs.dyn_objects);
 		return NFS4_OK;
 	case REMOVE_ASYNC_INDOUBT:
 		/* Never the synchronous path after an in-doubt manifest
 		 * commit (op_remove_try_async); the mapping is IO. */
 		free(rs.sm_entries);
+		dyn_stripe_objects_clear(&rs.dyn_objects);
 		return mds_status_to_nfs4(MDS_ERR_INDOUBT);
 	case REMOVE_ASYNC_NOT_TAKEN:
 	default:
@@ -2342,6 +2378,7 @@ enum nfs4_status op_remove(struct compound_data *cd,
 		}
 	}
 	free(rs.sm_entries);
+	dyn_stripe_objects_clear(&rs.dyn_objects);
 	return mds_status_to_nfs4(st);
 }
 
@@ -2771,7 +2808,11 @@ enum nfs4_status op_rename(struct compound_data *cd,
 	struct mds_ds_map_entry *rnm_sm_entries = NULL;
 	uint32_t rnm_sm_sc = 0;
 	uint32_t rnm_sm_mc = 0;
+	/* Dynamic striping: the overwritten file's grown-region objects,
+	 * snapshotted before the mutation (see op_remove). */
+	struct dyn_object_list rnm_dyn_objects;
 
+	memset(&rnm_dyn_objects, 0, sizeof(rnm_dyn_objects));
 	if (rnm_dst_final_reg) {
 		if (cd->lr != NULL && !cd->skip_transient_ndb) {
 			int rnm_lrc = 0;
@@ -2816,6 +2857,12 @@ enum nfs4_status op_rename(struct compound_data *cd,
 				rnm_sm_sc = 1;
 				rnm_sm_mc = 1;
 			}
+		}
+		if (!rnm_keep_orphan && cd->dyn != NULL &&
+		    dyn_flags_marked(rnm_dst_inode.flags)) {
+			(void)dyn_stripe_objects_snapshot(cd->dyn,
+							  &rnm_dst_inode,
+							  &rnm_dyn_objects);
 		}
 	}
 
@@ -2880,6 +2927,7 @@ enum nfs4_status op_rename(struct compound_data *cd,
 		compound_dirent_invalidate(cd, cd->current_fh.fileid,
 					   op->arg.rename.dst_name);
 		free(rnm_sm_entries);
+		dyn_stripe_objects_clear(&rnm_dyn_objects);
 		return mds_status_to_nfs4(st);
 	}
 	if (st == MDS_OK) {
@@ -2934,6 +2982,11 @@ enum nfs4_status op_rename(struct compound_data *cd,
 			enqueue_gc_for_final_unlink(
 				cd, rnm_dst_overwrite_fileid,
 				rnm_sm_entries, rnm_sm_sc, rnm_sm_mc);
+			if (cd->dyn != NULL &&
+			    dyn_flags_marked(rnm_dst_inode.flags)) {
+				dyn_stripe_unlinked(cd->dyn, &rnm_dst_inode,
+						    &rnm_dyn_objects);
+			}
 			if ((rnm_dst_inode.flags &
 			     MDS_IFLAG_INLINE_STRIPE) == 0U) {
 				(void)mds_cat_stripe_map_del(
@@ -2947,6 +3000,7 @@ enum nfs4_status op_rename(struct compound_data *cd,
 		}
 	}
 	free(rnm_sm_entries);
+	dyn_stripe_objects_clear(&rnm_dyn_objects);
 	return mds_status_to_nfs4(st);
 }
 

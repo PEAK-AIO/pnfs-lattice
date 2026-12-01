@@ -138,17 +138,19 @@ fi
 # Check 5: Copyright header
 # ---------------------------------------------------------------------------
 echo ""
-echo "--- PeakAIO copyright header ---"
+echo "--- Copyright header ---"
+# Historical files carry the PeakAIO notice; files added from the
+# NetApp phase onwards carry "(c) Mark Klarzynski NetApp.com".
 HDR_COUNT=0
 for f in "${C_FILES[@]}"; do
-    if ! head -5 "${f}" | grep -q "Copyright.*PeakAIO"; then
+    if ! head -5 "${f}" | grep -q -E "Copyright.*PeakAIO|\(c\) Mark Klarzynski NetApp.com"; then
         rel="${f#"${PROJECT_DIR}/"}"
-        check_fail "${rel}: missing PeakAIO copyright header"
+        check_fail "${rel}: missing copyright header"
         HDR_COUNT=$((HDR_COUNT + 1))
     fi
 done
 if [[ ${HDR_COUNT} -eq 0 ]]; then
-    check_pass "All files have PeakAIO copyright header"
+    check_pass "All files have a copyright header"
 fi
 
 # ---------------------------------------------------------------------------

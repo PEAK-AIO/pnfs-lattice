@@ -156,6 +156,14 @@ static void test_xattr_nosupport(void)
     ASSERT_EQ(mds_cat_xattr_del(&cat, NULL, 42, "user.k"), MDS_ERR_NOSUPPORT);
     ASSERT_EQ(mds_cat_xattr_list(&cat, 42, xattr_cb, NULL), MDS_ERR_NOSUPPORT);
     ASSERT_EQ(mds_cat_xattr_exists(&cat, 42, "user.k"), MDS_ERR_NOSUPPORT);
+    {
+        struct mds_xattr_guard guard = { 0, 0, 0 };
+
+        ASSERT_EQ(mds_cat_xattr_insert_if_absent(&cat, NULL, 42, "user.k", v,
+                                                 sizeof(v), &guard),
+                  MDS_ERR_NOSUPPORT);
+        ASSERT_EQ(mds_cat_xattr_insert_if_absent_supported(&cat), false);
+    }
 }
 
 /* --- Stripe maps -------------------------------------------------------- */
@@ -389,7 +397,7 @@ static void test_ns_composites_nosupport(void)
     child.fileid = 42;
     child.type = MDS_FTYPE_REG;
     ASSERT_EQ(mds_cat_ns_create_with_layout(&cat, 2, "f", MDS_FTYPE_REG, 0644,
-                                            0, 0, NULL, &out, 1, 1, 0,
+                                            0, 0, 0, NULL, &out, 1, 1, 0,
                                             UINT64_MAX, &sid, 1, &layout_ok,
                                             &layout_entry, &pop_su),
               MDS_ERR_NOSUPPORT);

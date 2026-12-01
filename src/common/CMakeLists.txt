@@ -6,6 +6,7 @@ add_library(pnfs_common STATIC
     threadpool.c
     heartbeat.c
     config.c
+    ${PROJECT_SOURCE_DIR}/src/mds/dyn_stripe_geom.c
     catalogue_backend_names.c
     error.c
     mds_histogram.c

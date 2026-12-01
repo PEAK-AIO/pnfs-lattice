@@ -708,6 +708,7 @@ static void rondb_create_build_child(struct mds_inode *child,
 				     uint64_t fileid, uint64_t parent_fileid,
 				     enum mds_file_type type, uint32_t mode,
 				     uint64_t uid, uint64_t gid,
+				     uint32_t inode_flags,
 				     const struct rondb_create_pop *pop)
 {
 	struct timespec now;
@@ -719,6 +720,9 @@ static void rondb_create_build_child(struct mds_inode *child,
 	child->mode = mode;
 	child->uid = uid;
 	child->gid = gid;
+	/* Caller-supplied bits (the dynamic striping geometry word) land
+	 * in the same create transaction as the inode row. */
+	child->flags = inode_flags;
 	/* v8 stored synthetic DS owner, carried out of the pop. */
 	child->synth_suid = pop->entry.synth_suid;
 	child->synth_sgid = pop->entry.synth_sgid;
@@ -740,6 +744,7 @@ static enum mds_status catalogue_rondb_ns_create(
 	const char *name,
 	enum mds_file_type type,
 	uint32_t mode, uint64_t uid, uint64_t gid,
+	uint32_t inode_flags,
 	struct ds_prealloc_ctx *prealloc,
 	struct mds_inode *out)
 {
@@ -782,7 +787,7 @@ static enum mds_status catalogue_rondb_ns_create(
 	}
 
 	rondb_create_build_child(&child, child_fid, parent_fileid, type, mode,
-				 uid, gid, &pop);
+				 uid, gid, inode_flags, &pop);
 	parent_nlink_delta = (type == MDS_FTYPE_DIR) ? 1 : 0;
 
 	if (rondb_inode_serialize(&child, 0, child_buf,
@@ -3250,6 +3255,7 @@ static enum mds_status catalogue_rondb_ns_create_with_layout(
 	const char *name,
 	enum mds_file_type type,
 	uint32_t mode, uint64_t uid, uint64_t gid,
+	uint32_t inode_flags,
 	struct ds_prealloc_ctx *prealloc,
 	struct mds_inode *out,
 	uint64_t layout_clientid, uint32_t layout_iomode,
@@ -3314,7 +3320,7 @@ static enum mds_status catalogue_rondb_ns_create_with_layout(
 	/* Build child inode (DS_PENDING only when the stripe has no
 	 * pre-captured FH). */
 	rondb_create_build_child(&child, child_fid, parent_fileid, type, mode,
-				 uid, gid, &pop);
+				 uid, gid, inode_flags, &pop);
 	parent_nlink_delta = (type == MDS_FTYPE_DIR) ? 1 : 0;
 
 	if (rondb_inode_serialize(&child, 0, child_buf,
@@ -3582,12 +3588,13 @@ static enum mds_status catalogue_rondb_recovery_get(
 static enum mds_status rondb_auth_ns_create(
 	struct mds_catalogue *cat, struct mds_cat_txn *txn,
 	uint64_t parent, const char *name, enum mds_file_type type,
-	uint32_t mode, uint64_t uid, uint64_t gid,
+	uint32_t mode, uint64_t uid, uint64_t gid, uint32_t inode_flags,
 	struct ds_prealloc_ctx *prealloc, struct mds_inode *out)
 {
 	(void)txn;
 	return catalogue_rondb_ns_create(cat, parent, name, type,
-					mode, uid, gid, prealloc, out);
+					mode, uid, gid, inode_flags,
+					prealloc, out);
 }
 
 static enum mds_status rondb_auth_ns_create_wide(
@@ -3966,6 +3973,45 @@ static enum mds_status rondb_auth_xattr_put(
 	/* Stage 7: atomic xattr + inode ctime/change touch. */
 	int rc = rondb_shim_xattr_put_atomic(h, fileid, name, val, vallen);
 	return (rc == 0) ? MDS_OK : MDS_ERR_IO;
+}
+
+/*
+ * Guarded insert-if-absent: one NDB transaction (inode row LM_Read +
+ * xattr insertTuple) in the shim.  Shim verdicts: 0 inserted, 1 the row
+ * exists, 2 guard failed / inode missing, -2 transient (the commit may
+ * have landed: INDOUBT, the caller re-sends the identical row), -1 I/O.
+ */
+static enum mds_status rondb_auth_xattr_insert_if_absent(
+	struct mds_catalogue *cat, struct mds_cat_txn *txn,
+	uint64_t fileid, const char *name,
+	const void *val, uint32_t vallen,
+	const struct mds_xattr_guard *guard)
+{
+	void *h = rondb_handle(cat);
+	int rc;
+
+	(void)txn;
+	if (h == NULL || name == NULL || guard == NULL ||
+	    (vallen > 0 && val == NULL)) {
+		return MDS_ERR_INVAL;
+	}
+	rc = rondb_shim_xattr_insert_guarded(h, fileid, name, val, vallen,
+					     guard->required_type,
+					     guard->required_flags,
+					     guard->forbidden_flags);
+	switch (rc) {
+	case 0:
+		catalog_stat_inc(&cat->stats.authority_writes);
+		return MDS_OK;
+	case 1:
+		return MDS_ERR_EXISTS;
+	case 2:
+		return MDS_ERR_STALE;
+	case -2:
+		return MDS_ERR_INDOUBT;
+	default:
+		return MDS_ERR_IO;
+	}
 }
 
 static enum mds_status rondb_auth_xattr_del(
@@ -4525,6 +4571,7 @@ static const struct mds_authority_ops rondb_authority_ops = {
 	.xattr_del         = rondb_auth_xattr_del,
 	.xattr_list        = catalogue_rondb_xattr_list,
 	.xattr_exists      = catalogue_rondb_xattr_exists,
+	.xattr_insert_if_absent = rondb_auth_xattr_insert_if_absent,
 	.stripe_map_get    = catalogue_rondb_stripe_map_get,
 	.stripe_map_put    = rondb_auth_stripe_map_put,
 	.stripe_map_del    = rondb_auth_stripe_map_del,
@@ -4624,6 +4671,7 @@ static const struct mds_authority_ops rondb_locked_authority_ops = {
 	.xattr_del         = rondb_auth_xattr_del,
 	.xattr_list        = catalogue_rondb_xattr_list,
 	.xattr_exists      = catalogue_rondb_xattr_exists,
+	.xattr_insert_if_absent = rondb_auth_xattr_insert_if_absent,
 	.stripe_map_get    = catalogue_rondb_stripe_map_get,
 	.stripe_map_put    = rondb_auth_stripe_map_put,
 	.stripe_map_del    = rondb_auth_stripe_map_del,

@@ -47,6 +47,11 @@
  *                          cookies strictly increasing
  *   heartbeat_passthrough  NOTFOUND / STALE reach the caller unchanged
  *                          (C4) and deregister honours the epoch
+ *   xattr_insert_guard     one winner per (inode, name) among racing
+ *                          insert-if-absent publishers, losers see
+ *                          EXISTS, the inode guard refuses a directory,
+ *                          a missing inode and a forbidden flag without
+ *                          writing (SKIP without the slot)
  *   capacity_exhaustion    MDS_ERR_NOSPC leaves state unchanged
  */
 
@@ -141,7 +146,13 @@ struct barrier_op {
     int iterations;
 };
 
-enum { OP_CREATE = 1, OP_REMOVE, OP_LINK, OP_SETATTR };
+enum { OP_CREATE = 1, OP_REMOVE, OP_LINK, OP_SETATTR, OP_XINSERT };
+
+/* Value thread @index offers in the xattr_insert_guard race. */
+static void xinsert_value(int index, char *buf, size_t cap)
+{
+    (void)snprintf(buf, cap, "candidate-%d", index);
+}
 
 static void gate_wait(struct start_gate *g)
 {
@@ -207,6 +218,20 @@ static void *barrier_op_main(void *arg)
                 op->st = st;
             }
         }
+        break;
+    }
+    case OP_XINSERT: {
+        struct mds_xattr_guard guard;
+        char value[32];
+
+        memset(&guard, 0, sizeof(guard));
+        guard.required_type = (uint8_t)MDS_FTYPE_REG;
+        guard.forbidden_flags = MDS_IFLAG_DELETE_PENDING;
+        xinsert_value(op->index, value, sizeof(value));
+        op->st = mds_cat_xattr_insert_if_absent(op->c->cat, NULL, op->target,
+                                                op->name, value,
+                                                (uint32_t)strlen(value),
+                                                &guard);
         break;
     }
     default:
@@ -1795,6 +1820,119 @@ static void capacity_exhaustion(struct ctx *c)
 }
 
 /* -----------------------------------------------------------------------
+ * xattr_insert_guard: THREADS publishers of one name on one inode --
+ * exactly one OK, every other EXISTS, the stored value is the winner's,
+ * the inode is not touched; the guard refuses a directory, a missing
+ * inode and an inode carrying a forbidden flag, writing nothing.
+ * ----------------------------------------------------------------------- */
+
+static void xattr_insert_guard(struct ctx *c)
+{
+    struct barrier_op ops[THREADS];
+    struct mds_inode f, d, before, after, attrs;
+    struct mds_xattr_guard guard;
+    const char *name = "system.lattice.test.p1";
+    void *val = NULL;
+    uint32_t vallen = 0;
+    char expect[32];
+    int ok = 0, exists = 0, winner = -1;
+    int i;
+    enum mds_status st;
+
+    memset(&guard, 0, sizeof(guard));
+    guard.required_type = (uint8_t)MDS_FTYPE_REG;
+    guard.forbidden_flags = MDS_IFLAG_DELETE_PENDING;
+    if (mds_cat_ns_create(c->cat, NULL, c->dir, "xg-f", MDS_FTYPE_REG, 0644, 0,
+                          0, NULL, &f) != MDS_OK ||
+        mds_cat_ns_create(c->cat, NULL, c->dir, "xg-d", MDS_FTYPE_DIR, 0755, 0,
+                          0, NULL, &d) != MDS_OK) {
+        ctx_fail(c, "fixture create failed");
+        return;
+    }
+    st = mds_cat_xattr_insert_if_absent(c->cat, NULL, d.fileid, name, "x", 1,
+                                        &guard);
+    if (st == MDS_ERR_NOSUPPORT) {
+        ctx_skip(c, "backend has no xattr_insert_if_absent slot");
+        return;
+    }
+    if (st != MDS_ERR_STALE) {
+        ctx_fail(c, "directory inode accepted: %s", status_name(st));
+    }
+    if (mds_cat_xattr_exists(c->cat, d.fileid, name) != MDS_ERR_NOTFOUND) {
+        ctx_fail(c, "guard failure wrote the row on the directory");
+    }
+    st = mds_cat_xattr_insert_if_absent(c->cat, NULL, 0xFFFFFFF0ULL, name, "x",
+                                        1, &guard);
+    if (st != MDS_ERR_STALE) {
+        ctx_fail(c, "missing inode accepted: %s", status_name(st));
+    }
+
+    /* The race. */
+    if (mds_cat_ns_getattr(c->cat, f.fileid, &before) != MDS_OK) {
+        ctx_fail(c, "getattr failed");
+        return;
+    }
+    memset(ops, 0, sizeof(ops));
+    for (i = 0; i < THREADS; i++) {
+        ops[i].c = c;
+        ops[i].what = OP_XINSERT;
+        ops[i].target = f.fileid;
+        ops[i].name = name;
+    }
+    run_ops(ops, THREADS);
+    for (i = 0; i < THREADS; i++) {
+        if (ops[i].st == MDS_OK) {
+            ok++;
+            winner = i;
+        } else if (ops[i].st == MDS_ERR_EXISTS) {
+            exists++;
+        } else {
+            ctx_fail(c, "publisher %d returned %s", i, status_name(ops[i].st));
+        }
+    }
+    if (ok != 1 || exists != THREADS - 1) {
+        ctx_fail(c, "%d winners and %d losers for %d publishers", ok, exists,
+                 THREADS);
+    }
+    if (winner >= 0) {
+        xinsert_value(winner, expect, sizeof(expect));
+        if (mds_cat_xattr_get(c->cat, f.fileid, name, &val, &vallen) != MDS_OK ||
+            vallen != strlen(expect) || memcmp(val, expect, vallen) != 0) {
+            ctx_fail(c, "stored value is not the winner's");
+        }
+        free(val);
+    }
+    if (mds_cat_ns_getattr(c->cat, f.fileid, &after) != MDS_OK ||
+        after.change != before.change) {
+        ctx_fail(c, "publication touched the inode change counter");
+    }
+
+    /* A forbidden flag closes the file to further publication. */
+    memset(&attrs, 0, sizeof(attrs));
+    attrs.flags = after.flags | MDS_IFLAG_DELETE_PENDING;
+    if (mds_cat_ns_setattr(c->cat, NULL, f.fileid, &attrs, MDS_ATTR_FLAGS) !=
+        MDS_OK) {
+        ctx_fail(c, "setattr flags failed");
+    } else {
+        st = mds_cat_xattr_insert_if_absent(c->cat, NULL, f.fileid,
+                                            "system.lattice.test.p2", "x", 1,
+                                            &guard);
+        if (st != MDS_ERR_STALE) {
+            ctx_fail(c, "forbidden flag accepted: %s", status_name(st));
+        }
+        if (mds_cat_xattr_exists(c->cat, f.fileid, "system.lattice.test.p2") !=
+            MDS_ERR_NOTFOUND) {
+            ctx_fail(c, "guard failure wrote the row");
+        }
+        attrs.flags = after.flags;
+        (void)mds_cat_ns_setattr(c->cat, NULL, f.fileid, &attrs, MDS_ATTR_FLAGS);
+    }
+    (void)mds_cat_xattr_del(c->cat, NULL, f.fileid, name);
+    (void)mds_cat_ns_remove(c->cat, NULL, c->dir, "xg-f");
+    (void)mds_cat_ns_remove(c->cat, NULL, c->dir, "xg-d");
+}
+
+/* -----------------------------------------------------------------------
  * Driver
  * ----------------------------------------------------------------------- */
 
@@ -1818,6 +1956,7 @@ static const struct subtest subtests[] = {
     { "callback_reentrancy",   callback_reentrancy,   true  },
     { "readdir_paging",        readdir_paging,        true  },
     { "heartbeat_passthrough", heartbeat_passthrough, false },
+    { "xattr_insert_guard",    xattr_insert_guard,    true  },
     { "capacity_exhaustion",   capacity_exhaustion,   false },
 };
 

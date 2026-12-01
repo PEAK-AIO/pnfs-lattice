@@ -37,6 +37,7 @@
 #include "lease_stripe_map.h"    /* stripe lease table (Phase 2) */
 #include "synth_uid.h"           /* RFC 8435 §2.2.1 synthetic UID derivation */
 #include "mds_op_metrics.h" /* MDS_TIME_CAT_OP probes on the LAYOUTGET path */
+#include "dyn_stripe.h"     /* dynamic striping: region grants */
 
 
 /* -----------------------------------------------------------------------
@@ -1101,6 +1102,97 @@ static bool layout_synth_inline_stripe(const struct mds_inode *inode,
 	return true;
 }
 
+/*
+ * Dynamic striping, region >= 1 (dyn_stripe.h).  The grant maps to the
+ * region's published record, claimed now when it does not exist yet.
+ * entries[] gets one row per slot in slot order, so the STRIPED
+ * flex-files form carries exactly the dispatch table the Linux client
+ * indexes with (offset / stripe_unit) mod stripe_count -- the rule the
+ * record was built for.  Fails closed:
+ *   - files layout type (one device id per segment): LAYOUTUNAVAILABLE,
+ *     the client falls back to MDS proxy I/O, which is region-aware;
+ *   - HMAC synthetic-owner mode (ffl_user derived per stripe index,
+ *     which is not the private coordinate): LAYOUTUNAVAILABLE;
+ *   - duplicate grant inside the guard window: DELAY (the LAYOUTGET
+ *     storm of one client's waiting threads);
+ *   - claim in flight / DS unusable / unknown publish outcome: DELAY;
+ *     file being deleted: STALE; unreadable record: IO.
+ */
+static enum nfs4_status layoutget_dyn_region(
+	struct compound_data *cd, const struct nfs4_arg_layoutget *a,
+	const struct mds_inode *inode, const struct dyn_geom *geom,
+	uint32_t region, const struct nfs4_stateid *client_sid,
+	bool is_renewal, uint64_t grant_offset, uint64_t grant_length,
+	struct mds_ds_map_entry **entries_out, uint32_t *stripe_count,
+	uint32_t *stripe_unit, uint32_t *mirror_count,
+	struct nfs4_stateid *stateid_out)
+{
+	struct dyn_region_record *rec = NULL;
+	struct mds_ds_map_entry *entries;
+	enum mds_status st;
+	uint32_t s;
+
+	if (a->layout_type != LAYOUT4_FLEX_FILES) {
+		return NFS4ERR_LAYOUTUNAVAILABLE;
+	}
+	if (cd->cfg != NULL && cd->cfg->ds_synth_secret_len > 0) {
+		return NFS4ERR_LAYOUTUNAVAILABLE;
+	}
+	if (dyn_stripe_grant_recent(cd->dyn, cd->clientid, inode->fileid,
+				    region)) {
+		return NFS4ERR_DELAY;
+	}
+	st = dyn_stripe_region_get(cd->dyn, inode, geom, region, true, &rec);
+	if (st != MDS_OK) {
+		return mds_status_to_nfs4(st);
+	}
+	entries = calloc(rec->width, sizeof(*entries));
+	if (entries == NULL) {
+		free(rec);
+		return NFS4ERR_RESOURCE;
+	}
+	for (s = 0; s < rec->width; s++) {
+		if (rec->slots[s].fh_len == 0 ||
+		    rec->slots[s].fh_len > MDS_NFS_FH_MAX) {
+			free(entries);
+			free(rec);
+			return NFS4ERR_DELAY;
+		}
+		entries[s].ds_id = rec->slots[s].ds_id;
+		entries[s].nfs_fh_len = rec->slots[s].fh_len;
+		memcpy(entries[s].nfs_fh, rec->slots[s].fh, rec->slots[s].fh_len);
+	}
+	*stripe_count = rec->width;
+	*mirror_count = 1;
+	*stripe_unit = geom->unit;
+	free(rec);
+
+	layout_pick_stateid(cd, client_sid, stateid_out);
+	if (!cd->skip_transient_ndb && cd->cat != NULL) {
+		struct layout_ds_id_list ds_ids = { 0 };
+		enum nfs4_status nst;
+
+		nst = layout_make_ds_list(entries, *stripe_count, &ds_ids);
+		if (nst != NFS4_OK) {
+			free(entries);
+			return nst;
+		}
+		layout_persist_grant(cd, is_renewal, stateid_out,
+				     LAYOUTIOMODE4_RW, grant_offset,
+				     grant_length, ds_ids.ids, ds_ids.count);
+		layout_ds_id_list_destroy(&ds_ids);
+	}
+	/* A writer reaching the tail of this region queues the next one;
+	 * readers (iomode READ) never grow the file. */
+	if (a->iomode == LAYOUTIOMODE4_RW) {
+		dyn_stripe_ahead(cd->dyn, inode, geom, region, grant_offset,
+				 grant_length);
+	}
+	dyn_stripe_grant_note(cd->dyn, cd->clientid, inode->fileid, region);
+	*entries_out = entries;
+	return NFS4_OK;
+}
+
 /* NOLINTNEXTLINE(readability-function-cognitive-complexity) */
 enum nfs4_status op_layoutget(struct compound_data *cd,
 				     const struct nfs4_op *op,
@@ -1233,6 +1325,45 @@ enum nfs4_status op_layoutget(struct compound_data *cd,
 		&grant_offset, &grant_length);
 	if (nst != NFS4_OK) {
 		return nst;
+	}
+
+	/*
+	 * Dynamic striping (dyn_stripe.h): a marked inode is granted
+	 * exactly the region holding the requested offset (or its hint /
+	 * lead split), never a range that crosses a region boundary, so
+	 * one segment always maps to one DS dispatch table.  The widened
+	 * window selected above only bounds the last (unbounded) region.
+	 * Region 0 then takes the ordinary 1x1 path below; region >= 1
+	 * takes the record path (layoutget_dyn_region).  Fails closed:
+	 * no engine, or a geometry this head cannot read, means no
+	 * layout -- the proxy path refuses such files too.
+	 */
+	const bool dyn_marked = dyn_flags_marked(inode.flags);
+	struct dyn_geom dyn_geom;
+	uint32_t dyn_region = 0;
+	bool dyn_region_grant = false;
+
+	memset(&dyn_geom, 0, sizeof(dyn_geom));
+	if (dyn_marked) {
+		enum dyn_range_status drs;
+
+		if (cd->dyn == NULL) {
+			return NFS4ERR_LAYOUTUNAVAILABLE;
+		}
+		st = dyn_stripe_geom_of(cd->dyn, &inode, &dyn_geom);
+		if (st != MDS_OK) {
+			return mds_status_to_nfs4(st);
+		}
+		drs = dyn_stripe_select_grant(cd->dyn, &dyn_geom, a->offset,
+					      a->minlength, grant_length,
+					      &dyn_region, &grant_offset,
+					      &grant_length);
+		if (drs == DYN_RANGE_BADLAYOUT) {
+			return NFS4ERR_BADLAYOUT;
+		}
+		if (drs != DYN_RANGE_OK) {
+			return NFS4ERR_INVAL;
+		}
 	}
 
 	/*
@@ -1547,7 +1678,28 @@ enum nfs4_status op_layoutget(struct compound_data *cd,
 	const bool inode_is_hpc_shared =
 		(inode.flags & MDS_IFLAG_HPC_SHARED) != 0;
 
-	if (cd->lcache != NULL &&
+	/* Dynamic striping, region >= 1: the segment comes from the
+	 * region record, never from the per-inode layout cache or the
+	 * inline 1x1 entry (both describe region 0 only). */
+	if (dyn_marked && dyn_region >= 1U) {
+		struct nfs4_stateid dyn_sid;
+
+		memset(&dyn_sid, 0, sizeof(dyn_sid));
+		nst = layoutget_dyn_region(cd, a, &inode, &dyn_geom,
+					   dyn_region, &client_sid,
+					   is_renewal, grant_offset,
+					   grant_length, &entries,
+					   &stripe_count, &stripe_unit,
+					   &mirror_count, &dyn_sid);
+		if (nst != NFS4_OK) {
+			return nst;
+		}
+		r->stateid = dyn_sid;
+		dyn_region_grant = true;
+		goto fill_layoutget_result;
+	}
+
+	if (cd->lcache != NULL && !dyn_marked &&
 	    !(inode.flags & MDS_IFLAG_DS_PENDING)) {
 		struct mds_ds_map_entry *cached_entries = NULL;
 		uint32_t c_sc = 0;
@@ -2298,7 +2450,15 @@ fill_layoutget_result:
 		cd->cfg_layoutget_newfile_fastpath &&
 		cd->wide_created_fileid != 0 &&
 		cd->wide_created_fileid == cd->current_fh.fileid;
-	if (cd->lcache != NULL &&
+	/* Dynamic striping: a region-0 RW grant that reaches the hint
+	 * split queues the pre-claim of region 1 (never blocks).  The
+	 * layout cache is keyed by fileid alone and so cannot hold a
+	 * per-region geometry: marked inodes are never cached. */
+	if (dyn_marked && dyn_region == 0U && a->iomode == LAYOUTIOMODE4_RW) {
+		dyn_stripe_region0_grant(cd->dyn, &inode, &dyn_geom,
+					 grant_offset, grant_length);
+	}
+	if (cd->lcache != NULL && !dyn_marked &&
 	    !layout_cache_was_hit && entries != NULL &&
 	    stripe_count > 0 && mirror_count > 0) {
 		(void)layout_cache_put(cd->lcache,
@@ -2449,7 +2609,16 @@ fill_layoutget_result:
 	 *   LEGACY   -- force legacy (mixed-kernel fleets).
 	 */
 	r->ff_xdr_form = NFS4_FF_XDR_FORM_LEGACY;
-	if (r->layout_type == LAYOUT4_FLEX_FILES && inode_is_hpc_shared) {
+	if (r->layout_type == LAYOUT4_FLEX_FILES && dyn_region_grant) {
+		/* Dynamic striping region: the record IS a dispatch table,
+		 * which only the striped form carries (the legacy form would
+		 * turn the slots into mirrors).  A width-1 region is a plain
+		 * one-DS segment in either form. */
+		if (stripe_count > 1) {
+			r->ff_xdr_form = NFS4_FF_XDR_FORM_STRIPED;
+			want_ff_mirror_count = 1;
+		}
+	} else if (r->layout_type == LAYOUT4_FLEX_FILES && inode_is_hpc_shared) {
 		bool pick_striped = false;
 		switch (cd->cfg_hpc_xdr_form) {
 		case MDS_HPC_XDR_FORM_STRIPED:

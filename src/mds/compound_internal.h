@@ -713,6 +713,29 @@ cat_create(struct compound_data *cd, uint64_t parent,
 				type, mode, uid, gid, pa, out);
 }
 
+/**
+ * cat_create with initial inode flag bits (dynamic striping geometry
+ * word); identical to cat_create when @p inode_flags is 0.
+ */
+static inline enum mds_status
+cat_create_flags(struct compound_data *cd, uint64_t parent,
+		 const char *name, enum mds_file_type type,
+		 uint32_t mode, uint64_t uid, uint64_t gid,
+		 uint32_t inode_flags, struct ds_prealloc_ctx *pa,
+		 struct mds_inode *out)
+{
+	if (cd->cat == NULL) {
+		return MDS_ERR_INVAL;
+	}
+	if (inode_flags == 0U) {
+		return mds_cat_ns_create(cd->cat, NULL, parent, name,
+					type, mode, uid, gid, pa, out);
+	}
+	return mds_cat_ns_create_flags(cd->cat, NULL, parent, name,
+				      type, mode, uid, gid, inode_flags,
+				      pa, out);
+}
+
 static inline enum mds_status
 cat_remove(struct compound_data *cd, uint64_t parent,
 	   const char *name)

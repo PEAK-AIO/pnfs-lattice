@@ -1,0 +1,199 @@
+/*
+ * (c) Mark Klarzynski NetApp.com
+ * SPDX-License-Identifier: MIT
+ *
+ * dyn_stripe.h -- Dynamic (progressive) FlexFiles striping engine.
+ *
+ * A file created while the feature is on is an ordinary 1x1 file whose
+ * inode carries a geometry word (dyn_stripe_geom.h).  Region 0 is the
+ * inline object; every later region is mapped by an immutable region
+ * record published with mds_cat_xattr_insert_if_absent, so two MDS
+ * heads that claim the same region end up with the same mapping (one
+ * inserts, the other adopts).  LAYOUTGET grants never cross a region.
+ *
+ * Objects of a claim are created at claimer-private coordinates
+ * (DYN_COORD_PRIVATE_MIN..MAX in the DS name {fileid}_{coord}_0), so
+ * the loser of a race leaves nothing another head could read, and its
+ * objects are reclaimed through the ordinary DS GC queue.
+ *
+ * Thread safety: every function is safe to call from any compound
+ * worker; the context's caches are guarded by their own mutexes,
+ * never held across catalogue or DS I/O.
+ */
+
+#ifndef DYN_STRIPE_H
+#define DYN_STRIPE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "pnfs_mds.h"
+#include "dyn_stripe_geom.h"
+
+struct mds_catalogue;
+struct mds_proxy_ctx;
+struct ds_cache;
+struct dyn_stripe_ctx;
+
+/** Borrowed dependencies; all must outlive the context. */
+struct dyn_stripe_deps {
+    struct mds_catalogue        *cat;
+    const struct mds_proxy_ctx  *proxy;      /**< may be NULL: claims DELAY */
+    const struct ds_cache       *ds_cache;   /**< may be NULL: registry reads */
+    uint32_t                     mds_id;
+    uint64_t                     boot_epoch;
+};
+
+/**
+ * Create the engine from the daemon configuration.  Validates the
+ * backend (insert-if-absent slot), publishes or verifies the
+ * cluster-wide schedule definition, and decides the gate.  A context
+ * is always returned when @p cfg->dyn_stripe.enabled is true so that
+ * existing dynamically striped files are still served; new files only
+ * get the geometry word while dyn_stripe_enabled() is true.
+ * @return MDS_OK, MDS_ERR_INVAL, MDS_ERR_NOMEM, or the catalogue error
+ *         that prevented the schedule check (context not created).
+ */
+enum mds_status dyn_stripe_create(const struct mds_config *cfg,
+                                  const struct dyn_stripe_deps *deps,
+                                  struct dyn_stripe_ctx **out);
+
+/** Stop background work and free the context (NULL-safe). */
+void dyn_stripe_destroy(struct dyn_stripe_ctx *ctx);
+
+/** True when new files may be created dynamically striped. */
+bool dyn_stripe_enabled(const struct dyn_stripe_ctx *ctx);
+
+/** Why the gate is closed (static string for logs / metrics). */
+const char *dyn_stripe_gate_reason(const struct dyn_stripe_ctx *ctx);
+
+/** Inode flag bits a new regular file gets (0 when the gate is closed). */
+uint32_t dyn_stripe_create_flags(const struct dyn_stripe_ctx *ctx);
+
+/** Region-0 length T of files created now (0 when the gate is closed). */
+uint64_t dyn_stripe_threshold(const struct dyn_stripe_ctx *ctx);
+
+/**
+ * Geometry of a marked inode.  Fails closed (MDS_ERR_IO) when the word
+ * is malformed or names a schedule this head cannot find in the
+ * catalogue; MDS_ERR_INVAL when the inode is not marked.
+ */
+enum mds_status dyn_stripe_geom_of(struct dyn_stripe_ctx *ctx,
+                                   const struct mds_inode *inode,
+                                   struct dyn_geom *geom);
+
+/**
+ * LAYOUTGET grant for a marked inode: the configured hint / lead and
+ * max_grant applied to dyn_select_grant().
+ */
+enum dyn_range_status dyn_stripe_select_grant(const struct dyn_stripe_ctx *ctx,
+                                              const struct dyn_geom *geom,
+                                              uint64_t offset,
+                                              uint64_t minlength,
+                                              uint64_t max_grant,
+                                              uint32_t *region,
+                                              uint64_t *grant_offset,
+                                              uint64_t *grant_length);
+
+/**
+ * Mapping of region @p region (>= 1): the published record, claimed
+ * first when @p claim is set and no record exists.  The record is a
+ * private copy the caller frees.
+ * @return MDS_OK; MDS_ERR_NOTFOUND (no record and !claim);
+ *         MDS_ERR_DELAY (a claim is in flight elsewhere, a DS is not
+ *         usable, the region-0 object is not ready yet, or the publish
+ *         outcome stayed unknown -- the client retries); MDS_ERR_STALE
+ *         (the file is being deleted); MDS_ERR_IO.
+ */
+enum mds_status dyn_stripe_region_get(struct dyn_stripe_ctx *ctx,
+                                      const struct mds_inode *inode,
+                                      const struct dyn_geom *geom,
+                                      uint32_t region, bool claim,
+                                      struct dyn_region_record **out);
+
+/**
+ * Duplicate-grant guard (the LAYOUTGET storm of many waiting threads
+ * on one client): true when this client was answered for this region
+ * within the configured window, in which case the caller should
+ * answer NFS4ERR_DELAY instead of minting another identical segment.
+ * dyn_stripe_grant_note() records an answer.
+ */
+bool dyn_stripe_grant_recent(struct dyn_stripe_ctx *ctx, uint64_t clientid,
+                             uint64_t fileid, uint32_t region);
+void dyn_stripe_grant_note(struct dyn_stripe_ctx *ctx, uint64_t clientid,
+                           uint64_t fileid, uint32_t region);
+
+/**
+ * Ahead-of-need hooks.  A region-0 RW grant that reaches the hint
+ * split queues region 1; an RW grant of bounded region k that reaches
+ * its tail queues region k + 1.  Never block.
+ */
+void dyn_stripe_region0_grant(struct dyn_stripe_ctx *ctx,
+                              const struct mds_inode *inode,
+                              const struct dyn_geom *geom,
+                              uint64_t grant_offset, uint64_t grant_length);
+void dyn_stripe_ahead(struct dyn_stripe_ctx *ctx,
+                      const struct mds_inode *inode,
+                      const struct dyn_geom *geom, uint32_t region,
+                      uint64_t grant_offset, uint64_t grant_length);
+
+/**
+ * Final unlink.  Region 0's object is the caller's business (it is in
+ * the inline map the ordinary remove path already queues); the private
+ * objects of the grown regions are named only by the region records,
+ * which some backends purge together with the inode.  So the caller
+ * snapshots them BEFORE the namespace mutation and hands the snapshot
+ * back once the unlink committed:
+ *
+ *   dyn_stripe_objects_snapshot()  pre-mutation, any failure leaves an
+ *                                  empty list (the objects then wait for
+ *                                  the scrub);
+ *   dyn_stripe_unlinked()          post-commit: queues one GC row per
+ *                                  object of the snapshot and of every
+ *                                  record still readable (a claim that
+ *                                  published in between), deletes the
+ *                                  record rows and forgets the cache.
+ *                                  @p snapshot may be NULL when the
+ *                                  inode row still exists (orphan
+ *                                  finalisation after the last CLOSE).
+ * Both are no-ops for an unmarked inode.
+ */
+struct dyn_object_list {
+    uint32_t                count;
+    struct dyn_region_slot *slots;      /**< heap; dyn_stripe_objects_clear */
+};
+
+enum mds_status dyn_stripe_objects_snapshot(struct dyn_stripe_ctx *ctx,
+                                            const struct mds_inode *inode,
+                                            struct dyn_object_list *out);
+void dyn_stripe_objects_clear(struct dyn_object_list *list);
+void dyn_stripe_unlinked(struct dyn_stripe_ctx *ctx,
+                         const struct mds_inode *inode,
+                         const struct dyn_object_list *snapshot);
+
+/** Forget cached records of a file (after unlink / before reuse). */
+void dyn_stripe_forget(struct dyn_stripe_ctx *ctx, uint64_t fileid);
+
+/**
+ * MDS proxy READ / WRITE for a marked inode (clients without a
+ * layout).  READ zero-fills unclaimed regions and never claims; WRITE
+ * claims on demand.  @p logical_size bounds the read.
+ */
+enum mds_status dyn_stripe_proxy_read(struct dyn_stripe_ctx *ctx,
+                                      const struct mds_inode *inode,
+                                      uint64_t logical_size,
+                                      uint64_t offset, uint32_t count,
+                                      void *buf, uint32_t *bytes_read,
+                                      bool *eof);
+enum mds_status dyn_stripe_proxy_write(struct dyn_stripe_ctx *ctx,
+                                       const struct mds_inode *inode,
+                                       uint64_t offset, const void *data,
+                                       uint32_t data_len,
+                                       uint32_t *bytes_written);
+
+/** Prometheus text of the engine's counters; bytes written or -1. */
+int dyn_stripe_metrics_render(const struct dyn_stripe_ctx *ctx, char *buf,
+                              size_t cap);
+
+#endif /* DYN_STRIPE_H */

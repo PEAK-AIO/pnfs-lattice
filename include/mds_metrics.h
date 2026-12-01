@@ -283,6 +283,18 @@ extern struct mds_branch_metrics g_branch_metrics;
 struct threadpool;
 void mds_metrics_set_rpc_threadpool(struct threadpool *tp);
 
+/**
+ * Register one extra Prometheus section appended by
+ * mds_metrics_prometheus_v2() (a subsystem whose counters live outside
+ * this registry, e.g. the dynamic striping engine).  @p fn writes at
+ * most @p cap bytes and returns the byte count or -1 on truncation.
+ * Pass fn = NULL to unregister; as with the threadpool pointer the
+ * hand-off is atomic but the lifetime is not -- stop the scrape
+ * server before destroying the context.  Thread-safe.
+ */
+typedef int (*mds_metrics_extra_render_fn)(void *ctx, char *buf, size_t cap);
+void mds_metrics_set_extra_renderer(mds_metrics_extra_render_fn fn, void *ctx);
+
 /** Global metrics instance. */
 extern struct mds_metrics g_metrics;
 

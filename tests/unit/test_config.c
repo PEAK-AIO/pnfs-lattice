@@ -452,6 +452,143 @@ static void test_log_unknown_tokens_ignored(void)
     unlink(path);
 }
 
+/* -------------------------------------------------------------------
+ * Dynamic striping keys
+ * ------------------------------------------------------------------- */
+
+static void test_dyn_stripe_defaults(void)
+{
+    char path[128];
+    struct mds_config cfg;
+    ASSERT_EQ(write_tmp_ini("", path), 0);
+    ASSERT_EQ(mds_config_load(path, &cfg), MDS_OK);
+    /* Off by default; the geometry defaults are the LAB4 QA profile. */
+    ASSERT_EQ(cfg.dyn_stripe.enabled, false);
+    ASSERT_TRUE(cfg.dyn_stripe.threshold_bytes == (8ULL << 20));
+    ASSERT_EQ((int)cfg.dyn_stripe.unit_bytes, 1 << 20);
+    ASSERT_EQ((int)cfg.dyn_stripe.sched_first_width, 4);
+    ASSERT_EQ((int)cfg.dyn_stripe.sched_increment, 4);
+    ASSERT_EQ((int)cfg.dyn_stripe.sched_max_width, 16);
+    ASSERT_EQ((int)cfg.dyn_stripe.sched_cycles, 8);
+    ASSERT_EQ((int)cfg.dyn_stripe.schedule_code, 7);
+    ASSERT_TRUE(cfg.dyn_stripe.hint_bytes == (1ULL << 20));
+    ASSERT_TRUE(cfg.dyn_stripe.lead_bytes == (16ULL << 20));
+    ASSERT_EQ((int)cfg.dyn_stripe.trigger, (int)DYN_TRIGGER_HINT);
+    ASSERT_EQ((int)cfg.dyn_stripe.ahead, (int)DYN_AHEAD_PRECLAIM);
+    ASSERT_EQ((int)cfg.dyn_stripe.ahead_wait_ms, 200);
+    ASSERT_EQ((int)cfg.dyn_stripe.ahead_workers, 4);
+    ASSERT_EQ((int)cfg.dyn_stripe.stream, (int)DYN_STREAM_TWO);
+    ASSERT_EQ((int)cfg.dyn_stripe.stream_parallelism, 12);
+    ASSERT_EQ((int)cfg.dyn_stripe.pool_depth, 0);
+    ASSERT_EQ((int)cfg.dyn_stripe.pool_batch, 4);
+    ASSERT_EQ((int)cfg.dyn_stripe.layout_recent_ttl_ms, 1000);
+    ASSERT_EQ(cfg.dyn_stripe.scrub_enabled, false);
+    ASSERT_EQ((int)cfg.dyn_stripe.scrub_interval_sec, 3600);
+    ASSERT_EQ((int)cfg.dyn_stripe.scrub_grace_sec, 600);
+    unlink(path);
+}
+
+static void test_dyn_stripe_parse(void)
+{
+    char path[128];
+    struct mds_config cfg;
+    ASSERT_EQ(write_tmp_ini(
+        "dyn_stripe_enabled = true\n"
+        "dyn_stripe_threshold_bytes = 16777216\n"
+        "dyn_stripe_unit_bytes = 65536\n"
+        "dyn_stripe_schedule = 2/2/8/4\n"
+        "dyn_stripe_schedule_code = 3\n"
+        "dyn_stripe_hint_bytes = 131072\n"
+        "dyn_stripe_lead_bytes = 0\n"
+        "dyn_stripe_trigger = off\n"
+        "dyn_stripe_ahead = off\n"
+        "dyn_stripe_ahead_wait_ms = 50\n"
+        "dyn_stripe_ahead_workers = 2\n"
+        "dyn_stripe_stream = remaining\n"
+        "dyn_stripe_stream_parallelism = 3\n"
+        "dyn_stripe_pool_depth = 64\n"
+        "dyn_stripe_pool_batch = 8\n"
+        "dyn_stripe_layout_recent_ttl_ms = 250\n"
+        "dyn_stripe_scrub_enabled = 1\n"
+        "dyn_stripe_scrub_interval_sec = 600\n"
+        "dyn_stripe_scrub_grace_sec = 30\n",
+        path), 0);
+    ASSERT_EQ(mds_config_load(path, &cfg), MDS_OK);
+    ASSERT_EQ(cfg.dyn_stripe.enabled, true);
+    ASSERT_TRUE(cfg.dyn_stripe.threshold_bytes == (16ULL << 20));
+    ASSERT_EQ((int)cfg.dyn_stripe.unit_bytes, 65536);
+    ASSERT_EQ((int)cfg.dyn_stripe.sched_first_width, 2);
+    ASSERT_EQ((int)cfg.dyn_stripe.sched_increment, 2);
+    ASSERT_EQ((int)cfg.dyn_stripe.sched_max_width, 8);
+    ASSERT_EQ((int)cfg.dyn_stripe.sched_cycles, 4);
+    ASSERT_EQ((int)cfg.dyn_stripe.schedule_code, 3);
+    ASSERT_TRUE(cfg.dyn_stripe.hint_bytes == 131072ULL);
+    ASSERT_TRUE(cfg.dyn_stripe.lead_bytes == 0ULL);
+    ASSERT_EQ((int)cfg.dyn_stripe.trigger, (int)DYN_TRIGGER_OFF);
+    ASSERT_EQ((int)cfg.dyn_stripe.ahead, (int)DYN_AHEAD_OFF);
+    ASSERT_EQ((int)cfg.dyn_stripe.ahead_wait_ms, 50);
+    ASSERT_EQ((int)cfg.dyn_stripe.ahead_workers, 2);
+    ASSERT_EQ((int)cfg.dyn_stripe.stream, (int)DYN_STREAM_REMAINING);
+    ASSERT_EQ((int)cfg.dyn_stripe.stream_parallelism, 3);
+    ASSERT_EQ((int)cfg.dyn_stripe.pool_depth, 64);
+    ASSERT_EQ((int)cfg.dyn_stripe.pool_batch, 8);
+    ASSERT_EQ((int)cfg.dyn_stripe.layout_recent_ttl_ms, 250);
+    ASSERT_EQ(cfg.dyn_stripe.scrub_enabled, true);
+    ASSERT_EQ((int)cfg.dyn_stripe.scrub_interval_sec, 600);
+    ASSERT_EQ((int)cfg.dyn_stripe.scrub_grace_sec, 30);
+    unlink(path);
+}
+
+/* Every malformed dyn_stripe key is a hard error, not a silent default:
+ * the geometry travels into inodes for life. */
+static void test_dyn_stripe_rejects(void)
+{
+    static const char *const bad[] = {
+        "dyn_stripe_unit_bytes = 3000\n",                 /* not a power of two */
+        "dyn_stripe_threshold_bytes = 12582912\n",        /* 12 MiB */
+        "dyn_stripe_threshold_bytes = 32768\n",           /* below 64 KiB */
+        "dyn_stripe_unit_bytes = 16777216\n",             /* U > T */
+        "dyn_stripe_schedule = 4/4/16\n",                 /* three fields */
+        "dyn_stripe_schedule = 0/4/16/8\n",               /* first 0 */
+        "dyn_stripe_schedule = 4/0/16/8\n",               /* no increment */
+        "dyn_stripe_schedule = 4/4/512/8\n",              /* max > 256 */
+        "dyn_stripe_schedule_code = 0\n",
+        "dyn_stripe_schedule_code = 32\n",
+        "dyn_stripe_hint_bytes = 4096\n",                 /* not a unit multiple */
+        "dyn_stripe_hint_bytes = 8388608\n",              /* not below T */
+        "dyn_stripe_lead_bytes = 1048577\n",
+        "dyn_stripe_trigger = birth\n",
+        "dyn_stripe_ahead = prepare\n",
+        "dyn_stripe_stream = maybe\n",
+        "dyn_stripe_ahead_workers = 9\n",
+        "dyn_stripe_ahead_wait_ms = 1001\n",
+        "dyn_stripe_pool_batch = 0\n",
+        "dyn_stripe_scrub_interval_sec = 10\n",
+        "dyn_stripe_nosuchkey = 1\n",
+    };
+    char path[128];
+    struct mds_config cfg;
+
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        ASSERT_EQ(write_tmp_ini(bad[i], path), 0);
+        if (mds_config_load(path, &cfg) != MDS_ERR_INVAL) {
+            fprintf(stderr, "  accepted: %s", bad[i]);
+            test_failed = 1;
+            unlink(path);
+            return;
+        }
+    }
+    /* A single transition (first == max) needs no increment, and a
+     * threshold equal to the unit is allowed. */
+    ASSERT_EQ(write_tmp_ini(
+        "dyn_stripe_schedule = 8/0/8/2\n"
+        "dyn_stripe_threshold_bytes = 1048576\n"
+        "dyn_stripe_hint_bytes = 0\n",
+        path), 0);
+    ASSERT_EQ(mds_config_load(path, &cfg), MDS_OK);
+    unlink(path);
+}
+
 int main(void)
 {
     fprintf(stdout, "test_config (RonDB-native)\n");
@@ -488,6 +625,11 @@ int main(void)
     RUN_TEST(test_log_defaults);
     RUN_TEST(test_log_keys_parse);
     RUN_TEST(test_log_unknown_tokens_ignored);
+
+    /* Dynamic striping keys. */
+    RUN_TEST(test_dyn_stripe_defaults);
+    RUN_TEST(test_dyn_stripe_parse);
+    RUN_TEST(test_dyn_stripe_rejects);
 
     fprintf(stdout, "\n  %d/%d tests passed\n", tests_passed, tests_run);
     return (tests_passed == tests_run) ? 0 : 1;

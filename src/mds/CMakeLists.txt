@@ -18,6 +18,8 @@ add_library(pnfs_mds_core STATIC
     delegation.c
     dir_delegation.c
     hpc_shared.c
+    dyn_stripe.c
+    # dyn_stripe_geom.c is built into pnfs_common (pure, config needs it)
     # layout_cache.c moved to src/modules/layout_cache/ (gated by ENABLE_LAYOUT_CACHE)
     # layout_commit_aggregator.c moved to src/modules/layout_commit_aggregator/ (gated by ENABLE_LAYOUT_COMMIT_AGGREGATOR)
     grace.c

@@ -65,6 +65,7 @@
 #include "mds_op_metrics.h"
 #include "mountd_compat.h"
 #include "hpc_shared.h"
+#include "dyn_stripe.h"
 #include "mds_cluster.h"
 #include "catalog_image.h"
 #include "failover_watchdog.h"
@@ -390,6 +391,13 @@ static int pt_flush_cb(uint64_t fileid, uint64_t change_delta,
 	return 0;
 }
 
+/* mds_metrics extra-section adapter for the dynamic striping engine
+ * (mds_metrics_set_extra_renderer). */
+static int dyn_metrics_render_cb(void *ctx, char *buf, size_t cap)
+{
+	return dyn_stripe_metrics_render(ctx, buf, cap);
+}
+
 /*
  * Parses the command line arguments. Currently the only argument is the config
  * file path, and there are no option arguments (other than -h/--help).
@@ -500,6 +508,7 @@ int main(int argc, char *argv[])
 	struct ds_gc *ds_gc = NULL;
 	struct mds_shard_map *shard_map = NULL;
 	struct layout_commit_aggregator *lcommit_agg = NULL;
+	struct dyn_stripe_ctx *dyn = NULL;
 	/* Catalog image fed by the backend's changefeed (image mode);
 	 * NULL when image mode is off or the backend has no feed. */
 	struct catalog_image *image = NULL;
@@ -1406,6 +1415,42 @@ int main(int argc, char *argv[])
 		}
 	}
 
+	/* 5a3. Dynamic (progressive) striping engine (dyn_stripe.h).
+	 *      Always created, so files striped by an earlier life or by
+	 *      another head are served and released correctly; new files
+	 *      only get the geometry word while the gate is open
+	 *      (dyn_stripe_enabled = true AND the backend / schedule
+	 *      checks pass).  An enabled engine whose schedule definition
+	 *      cannot be verified is a start-up failure: the operator
+	 *      asked for it and it cannot be honoured safely. */
+	{
+		struct dyn_stripe_deps dyn_deps;
+		enum mds_status dyn_st;
+
+		memset(&dyn_deps, 0, sizeof(dyn_deps));
+		dyn_deps.cat = cat;
+		dyn_deps.proxy = proxy;
+		dyn_deps.ds_cache = ds_cache;
+		dyn_deps.mds_id = cfg.self.id;
+		dyn_deps.boot_epoch = mds_boot_epoch;
+		dyn_st = dyn_stripe_create(&cfg, &dyn_deps, &dyn);
+		if (dyn_st != MDS_OK) {
+			dyn = NULL;
+			MDS_LOG_ERROR(LOG_COMP_MDS,
+				"dyn_stripe_create failed: %s",
+				mds_status_str(dyn_st));
+			if (cfg.dyn_stripe.enabled) {
+				exit_code = EXIT_FAILURE;
+				goto cleanup;
+			}
+		} else {
+			MDS_LOG_INFO(LOG_COMP_MDS,
+				"dynamic striping %s (gate: %s)",
+				cfg.dyn_stripe.enabled ? "enabled" : "disabled",
+				dyn_stripe_gate_reason(dyn));
+		}
+	}
+
 	/* 5b. Init DS async-prepare queue for generic DSes (Phase 6A).
 	 *     Only when DSes exist and proxy I/O is available. */
 	if (cfg.ds_count > 0 && proxy != NULL) {
@@ -1898,6 +1943,9 @@ int main(int argc, char *argv[])
 	 * exports pnfs_mds_rpc_worker_* / pnfs_mds_rpc_queue_*
 	 * gauges and the queue-wait histogram. */
 	mds_metrics_set_rpc_threadpool(rpc_tp);
+	if (dyn != NULL) {
+		mds_metrics_set_extra_renderer(dyn_metrics_render_cb, dyn);
+	}
 		rpc_cfg.ds_hm      = ds_hm;
 		rpc_cfg.smap       = smap;
 		rpc_cfg.membership = membership;
@@ -1908,6 +1956,7 @@ int main(int argc, char *argv[])
 		rpc_cfg.prealloc   = ds_pa;
 		rpc_cfg.ds_prepare = ds_prep;
 		rpc_cfg.ds_cache   = ds_cache;
+		rpc_cfg.dyn        = dyn;
 		rpc_cfg.cot        = cot;
 		rpc_cfg.transport  = NULL; /* rename 2PC on-demand per compound */
 
@@ -2550,6 +2599,13 @@ cleanup:
 	 * stops before we tear down the catalogue and proxy. */
 	ds_gc_stop(ds_gc);
 	ds_gc = NULL;
+	/* Dynamic striping engine: joins its pre-claim workers, which use
+	 * the proxy, the DS cache and the catalogue -- all still alive at
+	 * this point.  The scrape server was stopped above, so the metrics
+	 * hook is released first (hand-off is atomic, lifetime is not). */
+	mds_metrics_set_extra_renderer(NULL, NULL);
+	dyn_stripe_destroy(dyn);
+	dyn = NULL;
 	ds_prepare_destroy(ds_prep);
 	ds_prealloc_destroy(ds_pa);
 	if (ds_hm != NULL) {

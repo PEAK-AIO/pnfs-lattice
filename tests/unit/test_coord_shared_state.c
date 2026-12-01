@@ -333,7 +333,7 @@ static void test_ns_create_with_layout_nosupport_when_slot_null(void)
     memset(&entry, 0xFF, sizeof(entry));
     ASSERT_EQ(mds_cat_ns_create_with_layout_supported(&cat), false);
     ASSERT_EQ(mds_cat_ns_create_with_layout(&cat, 2, "f", MDS_FTYPE_REG,
-                                            0644, 0, 0, NULL, &out,
+                                            0644, 0, 0, 0, NULL, &out,
                                             1, 2, 0, UINT64_MAX, &sid, 1,
                                             &layout_ok, &entry, &pop_unit),
               MDS_ERR_NOSUPPORT);
@@ -438,6 +438,7 @@ static struct create_capture g_create;
 static enum mds_status fake_ns_create_with_layout(
     struct mds_catalogue *cat, uint64_t parent, const char *name,
     enum mds_file_type type, uint32_t mode, uint64_t uid, uint64_t gid,
+    uint32_t inode_flags,
     struct ds_prealloc_ctx *prealloc, struct mds_inode *out,
     uint64_t layout_clientid, uint32_t layout_iomode,
     uint64_t layout_offset, uint64_t layout_length,
@@ -445,6 +446,7 @@ static enum mds_status fake_ns_create_with_layout(
     bool *layout_ok, struct mds_ds_map_entry *layout_entry_out,
     uint32_t *layout_pop_stripe_unit_out)
 {
+    (void)inode_flags;
     g_create.cat = cat;
     g_create.parent = parent;
     g_create.name = name;
@@ -488,7 +490,7 @@ static void test_ns_create_with_layout_forwards_arguments(void)
 
     ASSERT_EQ(mds_cat_ns_create_with_layout_supported(&cat), true);
     ASSERT_EQ(mds_cat_ns_create_with_layout(
-                  &cat, 2, "newfile", MDS_FTYPE_REG, 0640, 1000, 2000,
+                  &cat, 2, "newfile", MDS_FTYPE_REG, 0640, 1000, 2000, 0,
                   (struct ds_prealloc_ctx *)&fake_prealloc, &out,
                   0xC1, 2, 0, UINT64_MAX, &sid, 4,
                   &layout_ok, &entry, &pop_unit),
