@@ -71,6 +71,7 @@
 #define DYN_SCHED_CODE_MIN          1U
 #define DYN_SCHED_CODE_MAX          31U
 #define DYN_MAX_WIDTH               256U  /* record must fit a 64 KiB row */
+#define DYN_MAX_WIDTH_LINUX_4K      32U   /* fits a 4 KiB LAYOUTGET reply */
 #define DYN_MAX_CYCLES              4096U
 #define DYN_COORD_PRIVATE_MIN       64U
 #define DYN_COORD_PRIVATE_MAX       1023U

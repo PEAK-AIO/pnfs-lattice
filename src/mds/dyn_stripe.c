@@ -22,6 +22,7 @@
 
 #include "dyn_stripe.h"
 #include "mds_catalogue.h"
+#include "mds_cluster.h"
 #include "proxy_io.h"
 #include "ds_cache.h"
 #include "mds_log.h"
@@ -37,6 +38,10 @@
 #define DYN_CLAIM_ATTEMPTS       8U      /* private-coordinate collisions */
 #define DYN_PUBLISH_RESENDS      3U      /* INDOUBT re-sends of one record */
 #define DYN_EWMA_SHIFT           3U      /* pre-claim time average */
+#define DYN_FLEET_RECHECK_NS     5000000000ULL  /* fleet gate re-check */
+#define DYN_FORMAT_VERSION       1U      /* on-disk format this build knows */
+#define DYN_XATTR_INCOMPAT       DYN_XATTR_PREFIX "incompat"
+#define DYN_XATTR_AWARE_FMT      DYN_XATTR_PREFIX "aware.%u"
 
 struct cache_entry {
     uint64_t fileid;
@@ -99,6 +104,7 @@ struct dyn_counters {
     _Atomic uint64_t claim_count;
 };
 
+/* NOLINTNEXTLINE(clang-analyzer-optin.performance.Padding) */
 struct dyn_stripe_ctx {
     struct dyn_stripe_deps deps;
 
@@ -119,9 +125,19 @@ struct dyn_stripe_ctx {
     uint32_t recent_ttl_ms;
     bool     synth_owner;
 
-    /* Gate. */
+    /* Gate (static part, decided at start). */
     bool        gate_open;
     const char *gate_reason;
+
+    /* Fleet gate (dynamic part): every registered head must run an
+     * aware build, proven by an aware.<mds_id> marker on the root inode
+     * that carries its registry boot epoch.  Re-checked lazily; the
+     * cached answer is what the hot path reads. */
+    bool                fleet_tracked;    /**< backend has a node registry */
+    pthread_mutex_t     fleet_lock;       /**< one re-check at a time */
+    _Atomic bool        fleet_aware;
+    _Atomic uint64_t    fleet_checked_ns;
+    _Atomic uint32_t    fleet_blocking_id;
 
     /* Schedules of other codes seen on inodes (fetched lazily). */
     pthread_mutex_t     sched_lock;
@@ -222,13 +238,247 @@ static enum mds_status schedule_ensure(struct dyn_stripe_ctx *ctx)
     return MDS_OK;
 }
 
+/* -----------------------------------------------------------------------
+ * Fleet gate.  A head that does not know the format would serve a
+ * marked file as a plain 1x1 file (wrong bytes past region 0), so new
+ * marked files are only created while EVERY head in the node registry
+ * has proven awareness: an aware.<mds_id> root xattr whose value is
+ * the boot epoch of that head's current registry row.  A head
+ * restarted with an unaware build gets a new epoch and no new marker,
+ * and the gate closes on the aware heads at their next re-check.
+ * The incompat marker records the on-disk format version once a gate
+ * has opened anywhere, so a later build can refuse a format it does
+ * not know.  (An unaware build cannot be made to check either marker;
+ * draining marked files before a downgrade is an operational rule.)
+ * ----------------------------------------------------------------------- */
+
+static void epoch_encode(uint64_t epoch, uint8_t out[8])
+{
+    int i;
+
+    for (i = 7; i >= 0; i--) {
+        out[i] = (uint8_t)(epoch & 0xFFU);
+        epoch >>= 8;
+    }
+}
+
+static uint64_t epoch_decode(const uint8_t *in)
+{
+    uint64_t v = 0;
+    int i;
+
+    for (i = 0; i < 8; i++) {
+        v = (v << 8) | in[i];
+    }
+    return v;
+}
+
+static enum mds_status fleet_publish_aware(struct dyn_stripe_ctx *ctx)
+{
+    char name[DYN_XATTR_NAME_MAX];
+    uint8_t wire[8];
+
+    (void)snprintf(name, sizeof(name), DYN_XATTR_AWARE_FMT,
+                   (unsigned)ctx->deps.mds_id);
+    epoch_encode(ctx->deps.boot_epoch, wire);
+    return mds_cat_xattr_put(ctx->deps.cat, NULL, MDS_FILEID_ROOT, name, wire,
+                             sizeof(wire));
+}
+
+/* The incompat marker: refuse a format newer than this build knows;
+ * publish ours when absent (insert-if-absent, so the first writer wins
+ * and a newer marker is never overwritten with an older one). */
+static bool fleet_format_compatible(struct dyn_stripe_ctx *ctx)
+{
+    struct mds_xattr_guard guard;
+    uint8_t wire[4];
+    void *val = NULL;
+    uint32_t len = 0;
+    enum mds_status st;
+
+    st = mds_cat_xattr_get(ctx->deps.cat, MDS_FILEID_ROOT, DYN_XATTR_INCOMPAT,
+                           &val, &len);
+    if (st == MDS_OK) {
+        uint32_t stored = UINT32_MAX;
+
+        if (len == sizeof(wire)) {
+            const uint8_t *b = val;
+
+            stored = ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) |
+                     ((uint32_t)b[2] << 8) | (uint32_t)b[3];
+        }
+        free(val);
+        return stored <= DYN_FORMAT_VERSION;
+    }
+    if (st != MDS_ERR_NOTFOUND) {
+        return false;
+    }
+    memset(&guard, 0, sizeof(guard));
+    wire[0] = 0;
+    wire[1] = 0;
+    wire[2] = 0;
+    wire[3] = (uint8_t)DYN_FORMAT_VERSION;
+    st = mds_cat_xattr_insert_if_absent(ctx->deps.cat, NULL, MDS_FILEID_ROOT,
+                                        DYN_XATTR_INCOMPAT, wire, sizeof(wire),
+                                        &guard);
+    return st == MDS_OK || st == MDS_ERR_EXISTS || st == MDS_ERR_INDOUBT;
+}
+
+struct fleet_scan {
+    struct dyn_stripe_ctx *ctx;
+    bool                   all_aware;
+    uint32_t               blocking_id;
+};
+
+static int fleet_node_cb(uint32_t mds_id, uint64_t boot_epoch,
+                         const char *hostname, uint16_t nfs_port,
+                         uint16_t grpc_port, uint64_t last_heartbeat_ns,
+                         void *arg)
+{
+    struct fleet_scan *fs = arg;
+    char name[DYN_XATTR_NAME_MAX];
+    void *val = NULL;
+    uint32_t len = 0;
+    bool aware = false;
+
+    (void)hostname;
+    (void)nfs_port;
+    (void)grpc_port;
+    (void)last_heartbeat_ns;
+    (void)snprintf(name, sizeof(name), DYN_XATTR_AWARE_FMT, (unsigned)mds_id);
+    if (mds_cat_xattr_get(fs->ctx->deps.cat, MDS_FILEID_ROOT, name, &val,
+                          &len) == MDS_OK) {
+        aware = (len == 8U && epoch_decode(val) == boot_epoch);
+        free(val);
+    }
+    if (!aware) {
+        fs->all_aware = false;
+        fs->blocking_id = mds_id;
+        return 1;
+    }
+    return 0;
+}
+
+/* Re-evaluate the fleet when the cached answer is older than the
+ * re-check interval.  Only one thread re-checks; the others keep
+ * using the cached answer.  Any failure to evaluate counts as "not
+ * aware" (fail closed). */
+static void fleet_refresh(struct dyn_stripe_ctx *ctx)
+{
+    struct fleet_scan fs;
+    uint64_t now;
+
+    if (!ctx->fleet_tracked) {
+        return;
+    }
+    now = now_ns();
+    if (now - atomic_load_explicit(&ctx->fleet_checked_ns,
+                                   memory_order_relaxed) <
+        DYN_FLEET_RECHECK_NS) {
+        return;
+    }
+    if (pthread_mutex_trylock(&ctx->fleet_lock) != 0) {
+        return;
+    }
+    fs.ctx = ctx;
+    fs.all_aware = true;
+    fs.blocking_id = 0;
+    if (mds_cluster_node_list(ctx->deps.cat, fleet_node_cb, &fs) != MDS_OK) {
+        fs.all_aware = false;
+    }
+    if (fs.all_aware !=
+        atomic_load_explicit(&ctx->fleet_aware, memory_order_relaxed)) {
+        if (fs.all_aware) {
+            MDS_LOG_INFO(LOG_COMP_MDS,
+                         "dyn_stripe: fleet gate open (every registered head "
+                         "is aware)");
+        } else {
+            MDS_LOG_WARN(LOG_COMP_MDS,
+                         "dyn_stripe: fleet gate closed (head %u is not "
+                         "aware or the registry is unreadable)",
+                         (unsigned)fs.blocking_id);
+        }
+    }
+    atomic_store_explicit(&ctx->fleet_blocking_id, fs.blocking_id,
+                          memory_order_relaxed);
+    atomic_store_explicit(&ctx->fleet_aware, fs.all_aware,
+                          memory_order_release);
+    atomic_store_explicit(&ctx->fleet_checked_ns, now, memory_order_relaxed);
+    pthread_mutex_unlock(&ctx->fleet_lock);
+}
+
 static void *ahead_worker_main(void *arg);
+
+/* The static gate: geometry, backend, owner mode, schedule, format.
+ * Returns a catalogue error only when the schedule could not be
+ * checked (the context is not usable then). */
+static enum mds_status gate_decide(struct dyn_stripe_ctx *ctx,
+                                   const struct mds_config *cfg)
+{
+    enum mds_status st;
+
+    ctx->gate_open = false;
+    ctx->gate_reason = "disabled";
+    if (!dyn_word_encode(ctx->threshold, ctx->unit, ctx->code, &ctx->word)) {
+        ctx->gate_reason = "geometry does not encode";
+        return MDS_OK;
+    }
+    if (!mds_cat_xattr_insert_if_absent_supported(ctx->deps.cat)) {
+        ctx->gate_reason = "catalogue backend lacks xattr_insert_if_absent";
+        return MDS_OK;
+    }
+    if (cfg->ds_synth_secret_len > 0U) {
+        ctx->gate_reason = "ds_synth_secret (HMAC owner mode) not supported";
+        return MDS_OK;
+    }
+    if (!ctx->enabled) {
+        return MDS_OK;
+    }
+    st = schedule_ensure(ctx);
+    if (st == MDS_ERR_EXISTS) {
+        ctx->gate_reason = "schedule code already defined differently";
+        return MDS_OK;
+    }
+    if (st != MDS_OK) {
+        return st;
+    }
+    if (!fleet_format_compatible(ctx)) {
+        ctx->gate_reason = "on-disk format newer than this build";
+        return MDS_OK;
+    }
+    ctx->gate_open = true;
+    ctx->gate_reason = "open";
+    return MDS_OK;
+}
+
+/* Fleet markers: an aware build announces itself whether or not the
+ * feature is enabled here (another head may have it on), and the gate
+ * additionally needs every registered head to be aware. */
+static void fleet_init(struct dyn_stripe_ctx *ctx)
+{
+    enum mds_status st;
+
+    ctx->fleet_tracked = mds_cluster_supported(ctx->deps.cat);
+    atomic_store(&ctx->fleet_aware, !ctx->fleet_tracked);
+    atomic_store(&ctx->fleet_checked_ns, 0U);
+    if (!ctx->fleet_tracked) {
+        return;
+    }
+    st = fleet_publish_aware(ctx);
+    if (st != MDS_OK) {
+        MDS_LOG_WARN(LOG_COMP_MDS,
+                     "dyn_stripe: could not publish the aware marker (%d); "
+                     "this head will not count as aware", (int)st);
+    }
+    fleet_refresh(ctx);
+}
 
 enum mds_status dyn_stripe_create(const struct mds_config *cfg,
                                   const struct dyn_stripe_deps *deps,
                                   struct dyn_stripe_ctx **out)
 {
     struct dyn_stripe_ctx *ctx;
+    enum mds_status st;
 
     if (cfg == NULL || deps == NULL || out == NULL || deps->cat == NULL) {
         return MDS_ERR_INVAL;
@@ -275,31 +525,17 @@ enum mds_status dyn_stripe_create(const struct mds_config *cfg,
     pthread_mutex_init(&ctx->ahead_lock, NULL);
     pthread_cond_init(&ctx->ahead_cond, NULL);
     pthread_cond_init(&ctx->ahead_done_cond, NULL);
+    pthread_mutex_init(&ctx->fleet_lock, NULL);
     atomic_store(&ctx->claim_seq, 1U);
 
-    ctx->gate_open = false;
-    ctx->gate_reason = "disabled";
-    if (!dyn_word_encode(ctx->threshold, ctx->unit, ctx->code, &ctx->word)) {
-        ctx->gate_reason = "geometry does not encode";
-    } else if (!mds_cat_xattr_insert_if_absent_supported(deps->cat)) {
-        ctx->gate_reason = "catalogue backend lacks xattr_insert_if_absent";
-    } else if (cfg->ds_synth_secret_len > 0U) {
-        ctx->gate_reason = "ds_synth_secret (HMAC owner mode) not supported";
-    } else if (ctx->enabled) {
-        enum mds_status st = schedule_ensure(ctx);
-
-        if (st == MDS_OK) {
-            ctx->gate_open = true;
-            ctx->gate_reason = "open";
-        } else if (st == MDS_ERR_EXISTS) {
-            ctx->gate_reason = "schedule code already defined differently";
-        } else {
-            dyn_stripe_destroy(ctx);
-            return st;
-        }
+    st = gate_decide(ctx, cfg);
+    if (st != MDS_OK) {
+        dyn_stripe_destroy(ctx);
+        return st;
     }
     ctx->sched_known[ctx->code] = ctx->gate_open;
     ctx->sched_by_code[ctx->code] = ctx->sched;
+    fleet_init(ctx);
     if (ctx->enabled && !ctx->gate_open) {
         MDS_LOG_WARN(LOG_COMP_MDS, "dyn_stripe: enabled but gate closed: %s",
                      ctx->gate_reason);
@@ -336,6 +572,7 @@ void dyn_stripe_destroy(struct dyn_stripe_ctx *ctx)
     pthread_cond_destroy(&ctx->ahead_done_cond);
     pthread_cond_destroy(&ctx->ahead_cond);
     pthread_mutex_destroy(&ctx->ahead_lock);
+    pthread_mutex_destroy(&ctx->fleet_lock);
     pthread_mutex_destroy(&ctx->recent_lock);
     pthread_cond_destroy(&ctx->inflight_cond);
     pthread_mutex_destroy(&ctx->inflight_lock);
@@ -347,16 +584,28 @@ void dyn_stripe_destroy(struct dyn_stripe_ctx *ctx)
 
 bool dyn_stripe_enabled(const struct dyn_stripe_ctx *ctx)
 {
-    return ctx != NULL && ctx->enabled && ctx->gate_open;
+    return ctx != NULL && ctx->enabled && ctx->gate_open &&
+           atomic_load_explicit(&ctx->fleet_aware, memory_order_acquire);
 }
 
 const char *dyn_stripe_gate_reason(const struct dyn_stripe_ctx *ctx)
 {
-    return ctx == NULL ? "no engine" : ctx->gate_reason;
+    if (ctx == NULL) {
+        return "no engine";
+    }
+    if (ctx->enabled && ctx->gate_open &&
+        !atomic_load_explicit(&ctx->fleet_aware, memory_order_acquire)) {
+        return "fleet: a registered head is not aware";
+    }
+    return ctx->gate_reason;
 }
 
-uint32_t dyn_stripe_create_flags(const struct dyn_stripe_ctx *ctx)
+uint32_t dyn_stripe_create_flags(struct dyn_stripe_ctx *ctx)
 {
+    if (ctx == NULL || !ctx->enabled || !ctx->gate_open) {
+        return 0U;
+    }
+    fleet_refresh(ctx);
     return dyn_stripe_enabled(ctx) ? ctx->word : 0U;
 }
 
@@ -1780,6 +2029,194 @@ void dyn_stripe_unlinked(struct dyn_stripe_ctx *ctx,
     }
     dyn_stripe_forget(ctx, inode->fileid);
     dyn_stripe_objects_clear(&all);
+}
+
+/* Per-object sparse length a size needs: the maximum over the regions
+ * that name the object (slot 0 of every region is the region-0 object). */
+struct trunc_plan {
+    struct dyn_object_list objects;
+    uint64_t              *lens;       /**< parallel to objects.slots */
+};
+
+static bool trunc_plan_add(struct trunc_plan *plan,
+                           const struct dyn_region_slot *slot, uint64_t len)
+{
+    uint32_t i;
+
+    for (i = 0; i < plan->objects.count; i++) {
+        if (plan->objects.slots[i].ds_id == slot->ds_id &&
+            plan->objects.slots[i].coord == slot->coord) {
+            if (len > plan->lens[i]) {
+                plan->lens[i] = len;
+            }
+            return true;
+        }
+    }
+    if (!object_list_add(&plan->objects, slot)) {
+        return false;
+    }
+    {
+        uint64_t *grown = realloc(plan->lens,
+                                  (size_t)plan->objects.count * sizeof(*grown));
+
+        if (grown == NULL) {
+            plan->objects.count--;
+            return false;
+        }
+        plan->lens = grown;
+        plan->lens[plan->objects.count - 1U] = len;
+    }
+    return true;
+}
+
+/* Every slot of every published record, with the length @p new_size
+ * needs for it. */
+static enum mds_status trunc_plan_records(struct dyn_stripe_ctx *ctx,
+                                          const struct mds_inode *inode,
+                                          const struct dyn_geom *geom,
+                                          uint64_t new_size,
+                                          struct trunc_plan *plan)
+{
+    uint32_t count = dyn_region_count(geom);
+    uint32_t k;
+
+    for (k = 1; k < count; k++) {
+        struct dyn_region_record *rec = NULL;
+        enum mds_status st;
+        uint32_t s;
+
+        st = record_read(ctx, geom, inode->fileid, k, &rec);
+        if (st == MDS_ERR_NOTFOUND) {
+            continue;
+        }
+        if (st != MDS_OK) {
+            return st;
+        }
+        for (s = 0; s < rec->width; s++) {
+            if (!trunc_plan_add(plan, &rec->slots[s],
+                                dyn_slot_local_len(geom, k, s, new_size))) {
+                free(rec);
+                return MDS_ERR_NOMEM;
+            }
+        }
+        free(rec);
+    }
+    return MDS_OK;
+}
+
+/* Apply the plan; the first failure is returned after every object. */
+static enum mds_status trunc_plan_apply(const struct dyn_stripe_ctx *ctx,
+                                        uint64_t fileid,
+                                        const struct trunc_plan *plan)
+{
+    enum mds_status first = MDS_OK;
+    uint32_t i;
+
+    for (i = 0; i < plan->objects.count; i++) {
+        const struct dyn_region_slot *slot = &plan->objects.slots[i];
+        enum mds_status st;
+
+        st = mds_proxy_truncate_ds_file_to(ctx->deps.proxy, slot->ds_id,
+                                           fileid, slot->coord, 0U,
+                                           plan->lens[i]);
+        if (st == MDS_OK || st == MDS_ERR_NOTFOUND) {
+            continue;
+        }
+        MDS_LOG_WARN(LOG_COMP_MDS,
+                     "dyn_stripe: truncate of %llu_%u_0 on ds %u to %llu "
+                     "failed (%d)",
+                     (unsigned long long)fileid, (unsigned)slot->coord,
+                     (unsigned)slot->ds_id, (unsigned long long)plan->lens[i],
+                     (int)st);
+        if (first == MDS_OK) {
+            first = st;
+        }
+    }
+    return first;
+}
+
+enum mds_status dyn_stripe_truncate(struct dyn_stripe_ctx *ctx,
+                                    const struct mds_inode *inode,
+                                    uint64_t new_size)
+{
+    struct trunc_plan plan;
+    struct dyn_region_slot slot0;
+    struct dyn_geom geom;
+    enum mds_status st;
+
+    if (ctx == NULL || inode == NULL || !dyn_flags_marked(inode->flags)) {
+        return MDS_ERR_INVAL;
+    }
+    if (ctx->deps.proxy == NULL) {
+        return MDS_ERR_NOSUPPORT;
+    }
+    st = dyn_stripe_geom_of(ctx, inode, &geom);
+    if (st != MDS_OK) {
+        return st;
+    }
+    st = region0_entry(ctx, inode, &slot0);
+    if (st != MDS_OK) {
+        return st;
+    }
+    memset(&plan, 0, sizeof(plan));
+    if (!trunc_plan_add(&plan, &slot0,
+                        (new_size < geom.threshold) ? new_size
+                                                    : geom.threshold)) {
+        st = MDS_ERR_NOMEM;
+    } else {
+        st = trunc_plan_records(ctx, inode, &geom, new_size, &plan);
+    }
+    if (st == MDS_OK) {
+        st = trunc_plan_apply(ctx, inode->fileid, &plan);
+    }
+    dyn_stripe_objects_clear(&plan.objects);
+    free(plan.lens);
+    return st;
+}
+
+bool dyn_stripe_object_named(struct dyn_stripe_ctx *ctx, uint64_t fileid,
+                             uint32_t ds_id, uint32_t coord)
+{
+    struct mds_inode inode;
+    struct dyn_geom geom;
+    enum mds_status st;
+    uint32_t count;
+    uint32_t k;
+
+    if (ctx == NULL) {
+        return true;
+    }
+    st = mds_cat_ns_getattr(ctx->deps.cat, fileid, &inode);
+    if (st == MDS_ERR_NOTFOUND) {
+        return false;    /* inode gone: nothing can name it */
+    }
+    if (st != MDS_OK || !dyn_flags_marked(inode.flags) ||
+        dyn_stripe_geom_of(ctx, &inode, &geom) != MDS_OK) {
+        return true;
+    }
+    count = dyn_region_count(&geom);
+    for (k = 1; k < count; k++) {
+        struct dyn_region_record *rec = NULL;
+        struct dyn_region_slot probe;
+        bool named;
+
+        st = record_read(ctx, &geom, fileid, k, &rec);
+        if (st == MDS_ERR_NOTFOUND) {
+            continue;
+        }
+        if (st != MDS_OK) {
+            return true;
+        }
+        memset(&probe, 0, sizeof(probe));
+        probe.ds_id = ds_id;
+        probe.coord = coord;
+        named = record_names_object(rec, &probe);
+        free(rec);
+        if (named) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /* One stripe unit of proxy I/O: the slot object holding @p offset in

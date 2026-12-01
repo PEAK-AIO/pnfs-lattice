@@ -482,6 +482,12 @@ enum mds_status mds_proxy_truncate_ds_file_to(const struct mds_proxy_ctx *ctx,
                                               uint32_t mirror,
                                               uint64_t length);
 
+/** Copy the registered mount path of @p ds_id into @p buf (NUL
+ *  terminated).  MDS_ERR_NOTFOUND when the DS is not mounted here,
+ *  MDS_ERR_INVAL when @p buf is too small. */
+enum mds_status mds_proxy_mount_path(const struct mds_proxy_ctx *ctx,
+                                     uint32_t ds_id, char *buf, size_t cap);
+
 /* -----------------------------------------------------------------------
  * NFSv4.2 proxy operations
  * ----------------------------------------------------------------------- */

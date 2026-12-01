@@ -62,14 +62,20 @@ enum mds_status dyn_stripe_create(const struct mds_config *cfg,
 /** Stop background work and free the context (NULL-safe). */
 void dyn_stripe_destroy(struct dyn_stripe_ctx *ctx);
 
-/** True when new files may be created dynamically striped. */
+/**
+ * True when new files may be created dynamically striped: the feature
+ * is on, the start-up checks passed, and (fleet gate) every head in the
+ * node registry has announced an aware build.  Reads the cached fleet
+ * answer; dyn_stripe_create_flags() refreshes it.
+ */
 bool dyn_stripe_enabled(const struct dyn_stripe_ctx *ctx);
 
 /** Why the gate is closed (static string for logs / metrics). */
 const char *dyn_stripe_gate_reason(const struct dyn_stripe_ctx *ctx);
 
-/** Inode flag bits a new regular file gets (0 when the gate is closed). */
-uint32_t dyn_stripe_create_flags(const struct dyn_stripe_ctx *ctx);
+/** Inode flag bits a new regular file gets (0 when the gate is closed).
+ *  Re-evaluates the fleet gate at most every few seconds. */
+uint32_t dyn_stripe_create_flags(struct dyn_stripe_ctx *ctx);
 
 /** Region-0 length T of files created now (0 when the gate is closed). */
 uint64_t dyn_stripe_threshold(const struct dyn_stripe_ctx *ctx);
@@ -177,6 +183,28 @@ void dyn_stripe_unlinked(struct dyn_stripe_ctx *ctx,
 
 /** Forget cached records of a file (after unlink / before reuse). */
 void dyn_stripe_forget(struct dyn_stripe_ctx *ctx, uint64_t fileid);
+
+/**
+ * SETATTR(size) on a marked inode, after the catalogue size changed:
+ * set every object of the file (region-0 object included) to the
+ * sparse length @p new_size needs, so bytes past the new end are
+ * discarded and a later extension reads zeros, not stale data.  Best
+ * effort per object; returns the first error after trying every one.
+ */
+enum mds_status dyn_stripe_truncate(struct dyn_stripe_ctx *ctx,
+                                    const struct mds_inode *inode,
+                                    uint64_t new_size);
+
+/**
+ * Scrub query: is the DS object ({fileid}_{coord}_0 on @p ds_id) named
+ * by a published record of @p fileid?  Answers "named" (keep) whenever
+ * the question cannot be settled -- a catalogue error, an unreadable
+ * record, an inode that is not dynamically striped -- and "unnamed"
+ * only for an inode that is gone or whose records are all readable and
+ * none names the object.
+ */
+bool dyn_stripe_object_named(struct dyn_stripe_ctx *ctx, uint64_t fileid,
+                             uint32_t ds_id, uint32_t coord);
 
 /**
  * MDS proxy READ / WRITE for a marked inode (clients without a

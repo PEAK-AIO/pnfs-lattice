@@ -66,6 +66,7 @@
 #include "mountd_compat.h"
 #include "hpc_shared.h"
 #include "dyn_stripe.h"
+#include "dyn_scrub.h"
 #include "mds_cluster.h"
 #include "catalog_image.h"
 #include "failover_watchdog.h"
@@ -391,12 +392,31 @@ static int pt_flush_cb(uint64_t fileid, uint64_t change_delta,
 	return 0;
 }
 
-/* mds_metrics extra-section adapter for the dynamic striping engine
- * (mds_metrics_set_extra_renderer). */
+/* mds_metrics extra-section adapter for the dynamic striping engine and
+ * its scrub (mds_metrics_set_extra_renderer). */
+struct dyn_metrics_sources {
+	struct dyn_stripe_ctx *dyn;
+	struct dyn_scrub      *scrub;
+};
+
 static int dyn_metrics_render_cb(void *ctx, char *buf, size_t cap)
 {
-	return dyn_stripe_metrics_render(ctx, buf, cap);
+	const struct dyn_metrics_sources *src = ctx;
+	int n;
+	int m;
+
+	n = dyn_stripe_metrics_render(src->dyn, buf, cap);
+	if (n < 0 || (size_t)n >= cap) {
+		return n;
+	}
+	m = dyn_scrub_metrics_render(src->scrub, buf + n, cap - (size_t)n);
+	if (m < 0) {
+		return -1;
+	}
+	return n + m;
 }
+
+static struct dyn_metrics_sources s_dyn_metrics;
 
 /*
  * Parses the command line arguments. Currently the only argument is the config
@@ -509,6 +529,7 @@ int main(int argc, char *argv[])
 	struct mds_shard_map *shard_map = NULL;
 	struct layout_commit_aggregator *lcommit_agg = NULL;
 	struct dyn_stripe_ctx *dyn = NULL;
+	struct dyn_scrub *dyn_scrub = NULL;
 	/* Catalog image fed by the backend's changefeed (image mode);
 	 * NULL when image mode is off or the backend has no feed. */
 	struct catalog_image *image = NULL;
@@ -1449,6 +1470,27 @@ int main(int argc, char *argv[])
 				cfg.dyn_stripe.enabled ? "enabled" : "disabled",
 				dyn_stripe_gate_reason(dyn));
 		}
+		/* Orphan scrub (off by default): reclaims private objects no
+		 * record names, through the ordinary DS GC. */
+		if (dyn != NULL && cfg.dyn_stripe.scrub_enabled &&
+		    proxy != NULL) {
+			dyn_st = dyn_scrub_start(dyn, cat, proxy,
+						 cfg.dyn_stripe.scrub_interval_sec,
+						 cfg.dyn_stripe.scrub_grace_sec,
+						 &dyn_scrub);
+			if (dyn_st != MDS_OK) {
+				dyn_scrub = NULL;
+				MDS_LOG_WARN(LOG_COMP_MDS,
+					"dyn_scrub_start failed: %s",
+					mds_status_str(dyn_st));
+			} else {
+				MDS_LOG_INFO(LOG_COMP_MDS,
+					"dynamic striping scrub active "
+					"(interval=%us, grace=%us)",
+					(unsigned)cfg.dyn_stripe.scrub_interval_sec,
+					(unsigned)cfg.dyn_stripe.scrub_grace_sec);
+			}
+		}
 	}
 
 	/* 5b. Init DS async-prepare queue for generic DSes (Phase 6A).
@@ -1944,7 +1986,10 @@ int main(int argc, char *argv[])
 	 * gauges and the queue-wait histogram. */
 	mds_metrics_set_rpc_threadpool(rpc_tp);
 	if (dyn != NULL) {
-		mds_metrics_set_extra_renderer(dyn_metrics_render_cb, dyn);
+		s_dyn_metrics.dyn = dyn;
+		s_dyn_metrics.scrub = dyn_scrub;
+		mds_metrics_set_extra_renderer(dyn_metrics_render_cb,
+					       &s_dyn_metrics);
 	}
 		rpc_cfg.ds_hm      = ds_hm;
 		rpc_cfg.smap       = smap;
@@ -2604,6 +2649,8 @@ cleanup:
 	 * this point.  The scrape server was stopped above, so the metrics
 	 * hook is released first (hand-off is atomic, lifetime is not). */
 	mds_metrics_set_extra_renderer(NULL, NULL);
+	dyn_scrub_stop(dyn_scrub);
+	dyn_scrub = NULL;
 	dyn_stripe_destroy(dyn);
 	dyn = NULL;
 	ds_prepare_destroy(ds_prep);

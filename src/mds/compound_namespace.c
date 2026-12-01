@@ -1210,6 +1210,25 @@ enum nfs4_status op_setattr(struct compound_data *cd,
 					      cd->current_fh.fileid);
 	}
 	/*
+	 * Dynamic striping: a size change on a marked inode is carried
+	 * to the region objects (dyn_stripe.h) once the catalogue holds
+	 * the new size, so bytes past the new end are discarded and a
+	 * later extension reads zeros.  Best effort: a DS that cannot be
+	 * reached is logged by the engine; the catalogue size is the
+	 * authority either way.
+	 */
+	if (st == MDS_OK && cd->dyn != NULL &&
+	    (op->arg.setattr.mask & MDS_ATTR_SIZE) != 0) {
+		struct mds_inode dyn_post;
+
+		if (cat_getattr(cd, cd->current_fh.fileid, &dyn_post) == MDS_OK &&
+		    dyn_post.type == MDS_FTYPE_REG &&
+		    dyn_flags_marked(dyn_post.flags)) {
+			(void)dyn_stripe_truncate(cd->dyn, &dyn_post,
+						  dyn_post.size);
+		}
+	}
+	/*
 	 * Mark Q5 P03 — layout-recall on truncate.
 	 *
 	 * RFC 8881 §12.5.5 / §18.30: a SETATTR that changes the file

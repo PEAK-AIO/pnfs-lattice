@@ -2816,6 +2816,26 @@ enum mds_status mds_proxy_link_ds_file(const struct mds_proxy_ctx *ctx,
     return MDS_OK;
 }
 
+enum mds_status mds_proxy_mount_path(const struct mds_proxy_ctx *ctx,
+                                     uint32_t ds_id, char *buf, size_t cap)
+{
+    const char *mount;
+    int n;
+
+    if (ctx == NULL || buf == NULL || cap == 0) {
+        return MDS_ERR_INVAL;
+    }
+    mount = find_mount(ctx, ds_id);
+    if (mount == NULL) {
+        return MDS_ERR_NOTFOUND;
+    }
+    n = snprintf(buf, cap, "%s", mount);
+    if (n < 0 || (size_t)n >= cap) {
+        return MDS_ERR_INVAL;
+    }
+    return MDS_OK;
+}
+
 /*
  * Set the length of a DS object exactly (truncate(2)): growing it
  * creates a sparse tail that reads as zeros, shrinking it discards

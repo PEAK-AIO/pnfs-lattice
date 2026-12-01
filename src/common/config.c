@@ -437,6 +437,20 @@ static bool config_validate_dyn_stripe(const struct mds_config *cfg)
                       "hpc_xdr_form=legacy: grown regions always use the "
                       "striped form (Linux 6.18+ clients)\n");
     }
+    /* The Linux flex-files client hard-codes a 4 KiB LAYOUTGET reply
+     * and never retries NFS4ERR_TOOSMALL, which would permanently
+     * send a file's I/O through the MDS.  One ff_data_server4 costs up
+     * to ~116 bytes with a 40-byte handle; 32 slots leave room for
+     * handles up to 64 bytes.  Refuse wider schedules while enabled. */
+    if (cfg->dyn_stripe.enabled &&
+        cfg->dyn_stripe.sched_max_width > DYN_MAX_WIDTH_LINUX_4K) {
+        (void)fprintf(stderr, "ERROR: dyn_stripe_schedule max width %u "
+                      "exceeds %u, the most a 4 KiB LAYOUTGET reply "
+                      "(Linux client limit) can carry\n",
+                      (unsigned)cfg->dyn_stripe.sched_max_width,
+                      (unsigned)DYN_MAX_WIDTH_LINUX_4K);
+        return false;
+    }
     return true;
 }
 
