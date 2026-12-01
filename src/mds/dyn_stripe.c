@@ -2058,24 +2058,78 @@ static bool object_list_add(struct dyn_object_list *list,
     return true;
 }
 
+/* Which regions have a record row, from one listing of the inode's
+ * xattrs: one catalogue round trip instead of one read per region, so
+ * the unlink of a file that never grew (the common small file) costs
+ * one listing, not count-1 reads plus count-1 deletes.  Fails closed:
+ * when the listing fails every region is assumed present and the
+ * per-region reads decide. */
+struct record_scan {
+    uint32_t count;
+    bool     present[DYN_MAX_REGIONS];
+};
+
+static int record_scan_cb(const char *name, size_t name_len, void *arg)
+{
+    static const char prefix[] = DYN_XATTR_PREFIX "p";
+    const size_t plen = sizeof(prefix) - 1U;
+    struct record_scan *scan = arg;
+    char digits[16];
+    char *end = NULL;
+    unsigned long region;
+
+    if (name_len <= plen || name_len - plen >= sizeof(digits) ||
+        strncmp(name, prefix, plen) != 0) {
+        return 0;
+    }
+    memcpy(digits, name + plen, name_len - plen);
+    digits[name_len - plen] = '\0';
+    region = strtoul(digits, &end, 10);
+    if (end == digits || *end != '\0' || region == 0U ||
+        region >= scan->count) {
+        return 0;
+    }
+    scan->present[region] = true;
+    return 0;
+}
+
+static void record_scan_run(struct dyn_stripe_ctx *ctx, uint64_t fileid,
+                            uint32_t count, struct record_scan *scan)
+{
+    memset(scan, 0, sizeof(*scan));
+    scan->count = (count < DYN_MAX_REGIONS) ? count : DYN_MAX_REGIONS;
+    if (mds_cat_xattr_list(ctx->deps.cat, fileid, record_scan_cb, scan) !=
+        MDS_OK) {
+        uint32_t k;
+
+        for (k = 1; k < scan->count; k++) {
+            scan->present[k] = true;
+        }
+    }
+}
+
 /* The private objects of every record readable now (straight from the
- * catalogue, not the cache), merged into @p list.  Unpublished regions
- * are skipped; the first other error is returned after every region
- * was tried. */
+ * catalogue, not the cache), merged into @p list; *@p scan tells which
+ * regions were found.  Unpublished regions are skipped; the first other
+ * error is returned after every region was tried. */
 static enum mds_status collect_objects(struct dyn_stripe_ctx *ctx,
                                        const struct mds_inode *inode,
                                        const struct dyn_geom *geom,
-                                       struct dyn_object_list *list)
+                                       struct dyn_object_list *list,
+                                       struct record_scan *scan)
 {
     enum mds_status first = MDS_OK;
-    uint32_t count = dyn_region_count(geom);
     uint32_t k;
 
-    for (k = 1; k < count; k++) {
+    record_scan_run(ctx, inode->fileid, dyn_region_count(geom), scan);
+    for (k = 1; k < scan->count; k++) {
         struct dyn_region_record *rec = NULL;
         enum mds_status st;
         uint32_t s;
 
+        if (!scan->present[k]) {
+            continue;
+        }
         st = record_read(ctx, geom, inode->fileid, k, &rec);
         if (st == MDS_ERR_NOTFOUND) {
             continue;
@@ -2117,7 +2171,11 @@ enum mds_status dyn_stripe_objects_snapshot(struct dyn_stripe_ctx *ctx,
     if (st != MDS_OK) {
         return st;
     }
-    st = collect_objects(ctx, inode, &geom, out);
+    {
+        struct record_scan scan;
+
+        st = collect_objects(ctx, inode, &geom, out, &scan);
+    }
     if (st != MDS_OK) {
         MDS_LOG_WARN(LOG_COMP_MDS,
                      "dyn_stripe: object snapshot of inode %llu incomplete "
@@ -2137,17 +2195,17 @@ void dyn_stripe_objects_clear(struct dyn_object_list *list)
     list->count = 0;
 }
 
-/* Delete the record rows of regions 1..count-1 (absent rows are fine). */
+/* Delete the record rows the scan found (absent rows are fine). */
 static void delete_records(struct dyn_stripe_ctx *ctx, uint64_t fileid,
-                           uint32_t count)
+                           const struct record_scan *scan)
 {
     uint32_t k;
 
-    for (k = 1; k < count; k++) {
+    for (k = 1; k < scan->count; k++) {
         char name[DYN_XATTR_NAME_MAX];
         enum mds_status st;
 
-        if (!dyn_record_name(k, name, sizeof(name))) {
+        if (!scan->present[k] || !dyn_record_name(k, name, sizeof(name))) {
             continue;
         }
         st = mds_cat_xattr_del(ctx->deps.cat, NULL, fileid, name);
@@ -2178,10 +2236,12 @@ void dyn_stripe_unlinked(struct dyn_stripe_ctx *ctx,
         }
     }
     if (dyn_stripe_geom_of(ctx, inode, &geom) == MDS_OK) {
+        struct record_scan scan;
+
         /* Records still readable: a claim that published after the
          * snapshot, or a backend that keeps xattr rows past the inode. */
-        (void)collect_objects(ctx, inode, &geom, &all);
-        delete_records(ctx, inode->fileid, dyn_region_count(&geom));
+        (void)collect_objects(ctx, inode, &geom, &all, &scan);
+        delete_records(ctx, inode->fileid, &scan);
     }
     for (i = 0; i < all.count; i++) {
         gc_object(ctx, inode->fileid, &all.slots[i]);
@@ -2359,6 +2419,44 @@ enum mds_status dyn_stripe_truncate(struct dyn_stripe_ctx *ctx,
     return st;
 }
 
+/* Grow the slots of one published record whose needed length changed
+ * between @p old_size and @p new_size; the slot holding the file's last
+ * byte is the writer's.  First error after every slot was tried. */
+static enum mds_status grow_record_slots(struct dyn_stripe_ctx *ctx,
+                                         uint64_t fileid,
+                                         const struct dyn_geom *geom,
+                                         const struct dyn_region_record *rec,
+                                         uint64_t old_size, uint64_t new_size)
+{
+    enum mds_status first = MDS_OK;
+    uint32_t s;
+
+    for (s = 0; s < rec->width; s++) {
+        uint64_t need = dyn_slot_local_len(geom, rec->region, s, new_size);
+        enum mds_status st;
+
+        if (need == 0U || need >= new_size ||
+            need <= dyn_slot_local_len(geom, rec->region, s, old_size)) {
+            continue;
+        }
+        st = sentinel_extend(ctx, fileid, &rec->slots[s], need);
+        if (st == MDS_OK) {
+            counter_add(&ctx->c.grow_ok, 1);
+            continue;
+        }
+        counter_add(&ctx->c.grow_failed, 1);
+        MDS_LOG_WARN(LOG_COMP_MDS,
+                     "dyn_stripe: growing %llu_%u_0 on ds %u to %llu failed (%d)",
+                     (unsigned long long)fileid, (unsigned)rec->slots[s].coord,
+                     (unsigned)rec->slots[s].ds_id, (unsigned long long)need,
+                     (int)st);
+        if (first == MDS_OK) {
+            first = st;
+        }
+    }
+    return first;
+}
+
 enum mds_status dyn_stripe_size_grew(struct dyn_stripe_ctx *ctx,
                                      const struct mds_inode *inode,
                                      uint64_t old_size, uint64_t new_size)
@@ -2386,47 +2484,22 @@ enum mds_status dyn_stripe_size_grew(struct dyn_stripe_ctx *ctx,
     for (k = 1; k < count; k++) {
         struct dyn_region_record *rec = NULL;
         uint64_t start = 0;
-        uint32_t s;
 
         if (!dyn_region_bounds(&geom, k, &start, NULL, NULL) ||
             start >= new_size) {
             break;
         }
         st = record_lookup(ctx, &geom, inode->fileid, k, &rec);
-        if (st == MDS_ERR_NOTFOUND) {
-            continue;    /* unclaimed: its claim sizes the objects */
+        if (st == MDS_OK) {
+            st = grow_record_slots(ctx, inode->fileid, &geom, rec, old_size,
+                                   new_size);
+            free(rec);
+        } else if (st == MDS_ERR_NOTFOUND) {
+            st = MDS_OK;    /* unclaimed: its claim sizes the objects */
         }
-        if (st != MDS_OK) {
-            if (first == MDS_OK) {
-                first = st;
-            }
-            continue;
+        if (st != MDS_OK && first == MDS_OK) {
+            first = st;
         }
-        for (s = 0; s < rec->width; s++) {
-            uint64_t need = dyn_slot_local_len(&geom, k, s, new_size);
-
-            if (need == 0U || need >= new_size ||
-                need <= dyn_slot_local_len(&geom, k, s, old_size)) {
-                continue;
-            }
-            st = sentinel_extend(ctx, inode->fileid, &rec->slots[s], need);
-            if (st != MDS_OK) {
-                counter_add(&ctx->c.grow_failed, 1);
-                MDS_LOG_WARN(LOG_COMP_MDS,
-                             "dyn_stripe: growing %llu_%u_0 on ds %u to %llu "
-                             "failed (%d)",
-                             (unsigned long long)inode->fileid,
-                             (unsigned)rec->slots[s].coord,
-                             (unsigned)rec->slots[s].ds_id,
-                             (unsigned long long)need, (int)st);
-                if (first == MDS_OK) {
-                    first = st;
-                }
-            } else {
-                counter_add(&ctx->c.grow_ok, 1);
-            }
-        }
-        free(rec);
     }
     return first;
 }
