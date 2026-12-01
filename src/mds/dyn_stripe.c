@@ -101,6 +101,8 @@ struct dyn_counters {
     _Atomic uint64_t fg_wait_timeout;
     _Atomic uint64_t escalations;
     _Atomic uint64_t proxy_zero_reads;
+    _Atomic uint64_t grow_ok;
+    _Atomic uint64_t grow_failed;
     _Atomic uint64_t claim_ns_sum;
     _Atomic uint64_t claim_count;
 };
@@ -1125,19 +1127,71 @@ static void gc_object(struct dyn_stripe_ctx *ctx, uint64_t fileid,
     counter_add(&ctx->c.objects_gc, 1);
 }
 
+/*
+ * Object lengths.  The objects of a grown region are sparse DS files
+ * written at logical file offsets, and the Linux client takes the data
+ * server's EOF as the truth for O_DIRECT reads: a read that meets a DS
+ * EOF inside the file stops short, a read past the file end only stops
+ * when the DS says EOF.  So every object must end exactly where the
+ * file's data ends on it: dyn_slot_local_len() of the current size, the
+ * maximum over the regions naming the object.  The client's own writes
+ * keep that true for the object they land on; the engine keeps it true
+ * for the others:
+ *   - a new private object is set to its length before it is published
+ *     (nobody else can write it yet, truncate(2) is safe);
+ *   - an object that may already carry client data (the region-0
+ *     object, a slot reused from another region, every object when the
+ *     size grows) is only ever grown, with a sentinel: one zero byte
+ *     written at the object's needed length.  That offset is the first
+ *     byte of the next stripe unit, which belongs to another object in
+ *     every region, so no client write can ever collide with it, and a
+ *     write never shrinks anything -- unlike a stat-then-truncate, which
+ *     could cut a write that landed in between.  The sentinel is never
+ *     placed at the file's own end (that byte is client data of the
+ *     object holding the last byte, whose length the client set).
+ * SETATTR(size) is the one path that sets lengths exactly, in both
+ * directions (dyn_stripe_truncate).
+ */
+static enum mds_status sentinel_extend(const struct dyn_stripe_ctx *ctx,
+                                       uint64_t fileid,
+                                       const struct dyn_region_slot *slot,
+                                       uint64_t need)
+{
+    static const uint8_t zero = 0U;
+
+    return mds_proxy_write_direct(ctx->deps.proxy, slot->ds_id, fileid,
+                                  slot->coord, 0U, need, &zero, 1U);
+}
+
+/* Grow @p slot of @p region to what @p size needs, unless the object
+ * holds the file's last byte (the writer sized it). */
+static enum mds_status grow_slot(const struct dyn_stripe_ctx *ctx,
+                                 uint64_t fileid, const struct dyn_geom *geom,
+                                 uint32_t region, uint32_t s,
+                                 const struct dyn_region_slot *slot,
+                                 uint64_t size)
+{
+    uint64_t need = dyn_slot_local_len(geom, region, s, size);
+
+    if (need == 0U || need >= size) {
+        return MDS_OK;
+    }
+    return sentinel_extend(ctx, fileid, slot, need);
+}
+
 /* Create one private object for @p slot on @p ds_id: exclusive create
- * with handle capture, owner, and (foreground only) the sparse length
- * the current size needs. */
+ * with handle capture, owner, and the exact length @p size needs. */
 static enum mds_status create_slot_object(struct dyn_stripe_ctx *ctx,
                                           const struct mds_inode *inode,
                                           const struct dyn_geom *geom,
                                           uint32_t region, uint32_t s,
                                           uint32_t ds_id,
                                           const struct dyn_claim_id *claim,
-                                          uint64_t size_for_sizing,
+                                          uint64_t size,
                                           struct dyn_region_slot *slot)
 {
     uint32_t attempt;
+    uint64_t need;
     enum mds_status st = MDS_ERR_EXISTS;
 
     memset(slot, 0, sizeof(*slot));
@@ -1159,25 +1213,17 @@ static enum mds_status create_slot_object(struct dyn_stripe_ctx *ctx,
                                              inode->fileid, slot->coord, 0U,
                                              (uid_t)inode->synth_suid,
                                              (gid_t)inode->synth_sgid);
-        if (st != MDS_OK) {
-            gc_object(ctx, inode->fileid, slot);
-            return st;
-        }
     }
-    if (size_for_sizing > 0U) {
-        uint64_t len = dyn_slot_local_len(geom, region, s, size_for_sizing);
-
-        if (len > 0U) {
-            st = mds_proxy_truncate_ds_file_to(ctx->deps.proxy, ds_id,
-                                               inode->fileid, slot->coord, 0U,
-                                               len);
-            if (st != MDS_OK) {
-                gc_object(ctx, inode->fileid, slot);
-                return st;
-            }
-        }
+    need = dyn_slot_local_len(geom, region, s, size);
+    if (st == MDS_OK && need > 0U) {
+        st = mds_proxy_truncate_ds_file_to(ctx->deps.proxy, ds_id,
+                                           inode->fileid, slot->coord, 0U,
+                                           need);
     }
-    return MDS_OK;
+    if (st != MDS_OK) {
+        gc_object(ctx, inode->fileid, slot);
+    }
+    return st;
 }
 
 /* -----------------------------------------------------------------------
@@ -1200,10 +1246,16 @@ static void wait_lower_inflight(struct dyn_stripe_ctx *ctx, uint64_t fileid,
 }
 
 /* Slots a published record of another region already created: a
- * later region reuses slot s of any published region that has it. */
+ * later region reuses slot s of any published region that has it.  The
+ * slot that would hold the file's last byte (size already inside this
+ * region, which only SETATTR can have done) is not reused: a reused
+ * object may be shorter than the size and can only be grown by the
+ * sentinel, which must not be placed at the file's end; a fresh object
+ * is sized exactly instead. */
 static void reuse_from_published(struct dyn_stripe_ctx *ctx,
                                  const struct dyn_geom *geom,
                                  uint64_t fileid, uint32_t region,
+                                 uint64_t size,
                                  struct dyn_region_record *rec,
                                  bool *have)
 {
@@ -1221,13 +1273,47 @@ static void reuse_from_published(struct dyn_stripe_ctx *ctx,
             continue;
         }
         for (s = 1; s < rec->width && s < other->width; s++) {
-            if (!have[s]) {
+            uint64_t need = dyn_slot_local_len(geom, region, s, size);
+
+            if (!have[s] && (need == 0U || need < size)) {
                 rec->slots[s] = other->slots[s];
                 have[s] = true;
             }
         }
         free(other);
     }
+}
+
+/* Grow the region-0 object and the reused slots to what @p size needs
+ * in @p region before the record is published. */
+static enum mds_status grow_reused_slots(const struct dyn_stripe_ctx *ctx,
+                                         uint64_t fileid,
+                                         const struct dyn_geom *geom,
+                                         const struct dyn_region_record *rec,
+                                         const bool *have, uint64_t size)
+{
+    uint32_t s;
+
+    for (s = 0; s < rec->width; s++) {
+        enum mds_status st;
+
+        if (!have[s]) {
+            continue;
+        }
+        st = grow_slot(ctx, fileid, geom, rec->region, s, &rec->slots[s],
+                       size);
+        if (st != MDS_OK) {
+            MDS_LOG_WARN(LOG_COMP_MDS,
+                         "dyn_stripe: growing %llu_%u_0 on ds %u for region "
+                         "%u failed (%d); claim deferred",
+                         (unsigned long long)fileid,
+                         (unsigned)rec->slots[s].coord,
+                         (unsigned)rec->slots[s].ds_id, (unsigned)rec->region,
+                         (int)st);
+            return (st == MDS_ERR_NOTFOUND) ? MDS_ERR_DELAY : st;
+        }
+    }
+    return MDS_OK;
 }
 
 /* True when @p rec names the object (ds, coord) in one of its slots. */
@@ -1364,8 +1450,8 @@ static enum mds_status publish(struct dyn_stripe_ctx *ctx,
 }
 
 /* Freshest size for the claim: a background claim must not race a
- * writer that already reached the region (MDS_ERR_NOTFOUND = skip); a
- * foreground claim sizes to it.  STALE once the file is being deleted. */
+ * writer that already reached the region (MDS_ERR_NOTFOUND = skip).
+ * STALE once the file is being deleted. */
 static enum mds_status claim_size(struct dyn_stripe_ctx *ctx,
                                   const struct mds_inode *inode,
                                   bool background, uint64_t region_start,
@@ -1397,7 +1483,7 @@ static enum mds_status create_missing_slots(struct dyn_stripe_ctx *ctx,
                                             struct dyn_region_record *rec,
                                             const uint32_t *slot_ds,
                                             bool *have, bool *created,
-                                            uint64_t size_for_sizing)
+                                            uint64_t size)
 {
     uint32_t s;
 
@@ -1408,7 +1494,7 @@ static enum mds_status create_missing_slots(struct dyn_stripe_ctx *ctx,
             continue;
         }
         st = create_slot_object(ctx, inode, geom, rec->region, s, slot_ds[s],
-                                &rec->claim, size_for_sizing, &rec->slots[s]);
+                                &rec->claim, size, &rec->slots[s]);
         if (st != MDS_OK) {
             gc_created_objects(ctx, inode->fileid, rec, created, NULL);
             return st;
@@ -1431,10 +1517,12 @@ static void note_preclaim_time(struct dyn_stripe_ctx *ctx, uint64_t took)
 }
 
 /*
- * Build and publish the record of @p region.  Background claims never
- * size objects and give up (SKIPPED, MDS_ERR_NOTFOUND) when the file
- * already reaches into the region, so only a foreground claim ever
- * sizes an object and nothing is sized after publication.
+ * Build and publish the record of @p region.  Background claims give
+ * up (SKIPPED, MDS_ERR_NOTFOUND) when the file already reaches into the
+ * region, so they size nothing; a foreground claim sizes every slot to
+ * the size the file already has before the record is published.  After
+ * publication only size growth (dyn_stripe_size_grew) and SETATTR
+ * (dyn_stripe_truncate) touch object lengths.
  */
 static enum mds_status claim_region(struct dyn_stripe_ctx *ctx,
                                     const struct mds_inode *inode,
@@ -1472,7 +1560,11 @@ static enum mds_status claim_region(struct dyn_stripe_ctx *ctx,
     }
     if (st == MDS_OK) {
         wait_lower_inflight(ctx, inode->fileid, region);
-        reuse_from_published(ctx, geom, inode->fileid, region, rec, have);
+        reuse_from_published(ctx, geom, inode->fileid, region, size, rec,
+                             have);
+        st = grow_reused_slots(ctx, inode->fileid, geom, rec, have, size);
+    }
+    if (st == MDS_OK) {
         st = placement(ctx, slot0.ds_id, rec->width, slot_ds);
     }
     if (st == MDS_OK) {
@@ -1480,7 +1572,7 @@ static enum mds_status claim_region(struct dyn_stripe_ctx *ctx,
         rec->claim.boot_epoch = ctx->deps.boot_epoch;
         rec->claim.seq = atomic_fetch_add(&ctx->claim_seq, 1U);
         st = create_missing_slots(ctx, inode, geom, rec, slot_ds, have,
-                                  created, background ? 0U : size);
+                                  created, size);
     }
     if (st != MDS_OK) {
         free(rec);
@@ -2171,7 +2263,9 @@ static enum mds_status trunc_plan_records(struct dyn_stripe_ctx *ctx,
     return MDS_OK;
 }
 
-/* Apply the plan; the first failure is returned after every object. */
+/* Apply the plan: set every object to the length the new size needs,
+ * in either direction.  The first failure is returned after every
+ * object was tried. */
 static enum mds_status trunc_plan_apply(const struct dyn_stripe_ctx *ctx,
                                         uint64_t fileid,
                                         const struct trunc_plan *plan)
@@ -2202,6 +2296,32 @@ static enum mds_status trunc_plan_apply(const struct dyn_stripe_ctx *ctx,
     return first;
 }
 
+/* The region-0 object's length for @p size: region 0's own bytes and
+ * its slot-0 units of every region up to the one holding the size,
+ * published or not.  Slot 0 of every region is this object, so SETATTR
+ * sizes it for claims that have not happened yet (a reused private
+ * slot is sized by its claim instead; see reuse_from_published). */
+static uint64_t region0_len_for(const struct dyn_geom *geom, uint64_t size)
+{
+    uint64_t len = (size < geom->threshold) ? size : geom->threshold;
+    uint32_t count = dyn_region_count(geom);
+    uint32_t k;
+
+    for (k = 1; k < count; k++) {
+        uint64_t start = 0;
+        uint64_t need;
+
+        if (!dyn_region_bounds(geom, k, &start, NULL, NULL) || start >= size) {
+            break;
+        }
+        need = dyn_slot_local_len(geom, k, 0, size);
+        if (need > len) {
+            len = need;
+        }
+    }
+    return len;
+}
+
 enum mds_status dyn_stripe_truncate(struct dyn_stripe_ctx *ctx,
                                     const struct mds_inode *inode,
                                     uint64_t new_size)
@@ -2226,9 +2346,7 @@ enum mds_status dyn_stripe_truncate(struct dyn_stripe_ctx *ctx,
         return st;
     }
     memset(&plan, 0, sizeof(plan));
-    if (!trunc_plan_add(&plan, &slot0,
-                        (new_size < geom.threshold) ? new_size
-                                                    : geom.threshold)) {
+    if (!trunc_plan_add(&plan, &slot0, region0_len_for(&geom, new_size))) {
         st = MDS_ERR_NOMEM;
     } else {
         st = trunc_plan_records(ctx, inode, &geom, new_size, &plan);
@@ -2239,6 +2357,78 @@ enum mds_status dyn_stripe_truncate(struct dyn_stripe_ctx *ctx,
     dyn_stripe_objects_clear(&plan.objects);
     free(plan.lens);
     return st;
+}
+
+enum mds_status dyn_stripe_size_grew(struct dyn_stripe_ctx *ctx,
+                                     const struct mds_inode *inode,
+                                     uint64_t old_size, uint64_t new_size)
+{
+    struct dyn_geom geom;
+    enum mds_status first = MDS_OK;
+    enum mds_status st;
+    uint32_t count;
+    uint32_t k;
+
+    if (ctx == NULL || inode == NULL || !dyn_flags_marked(inode->flags)) {
+        return MDS_ERR_INVAL;
+    }
+    if (new_size <= old_size) {
+        return MDS_OK;
+    }
+    if (ctx->deps.proxy == NULL) {
+        return MDS_ERR_NOSUPPORT;
+    }
+    st = dyn_stripe_geom_of(ctx, inode, &geom);
+    if (st != MDS_OK) {
+        return st;
+    }
+    count = dyn_region_count(&geom);
+    for (k = 1; k < count; k++) {
+        struct dyn_region_record *rec = NULL;
+        uint64_t start = 0;
+        uint32_t s;
+
+        if (!dyn_region_bounds(&geom, k, &start, NULL, NULL) ||
+            start >= new_size) {
+            break;
+        }
+        st = record_lookup(ctx, &geom, inode->fileid, k, &rec);
+        if (st == MDS_ERR_NOTFOUND) {
+            continue;    /* unclaimed: its claim sizes the objects */
+        }
+        if (st != MDS_OK) {
+            if (first == MDS_OK) {
+                first = st;
+            }
+            continue;
+        }
+        for (s = 0; s < rec->width; s++) {
+            uint64_t need = dyn_slot_local_len(&geom, k, s, new_size);
+
+            if (need == 0U || need >= new_size ||
+                need <= dyn_slot_local_len(&geom, k, s, old_size)) {
+                continue;
+            }
+            st = sentinel_extend(ctx, inode->fileid, &rec->slots[s], need);
+            if (st != MDS_OK) {
+                counter_add(&ctx->c.grow_failed, 1);
+                MDS_LOG_WARN(LOG_COMP_MDS,
+                             "dyn_stripe: growing %llu_%u_0 on ds %u to %llu "
+                             "failed (%d)",
+                             (unsigned long long)inode->fileid,
+                             (unsigned)rec->slots[s].coord,
+                             (unsigned)rec->slots[s].ds_id,
+                             (unsigned long long)need, (int)st);
+                if (first == MDS_OK) {
+                    first = st;
+                }
+            } else {
+                counter_add(&ctx->c.grow_ok, 1);
+            }
+        }
+        free(rec);
+    }
+    return first;
 }
 
 bool dyn_stripe_object_named(struct dyn_stripe_ctx *ctx, uint64_t fileid,
@@ -2505,6 +2695,10 @@ int dyn_stripe_metrics_render(const struct dyn_stripe_ctx *ctx, char *buf,
         "# HELP pnfs_mds_dyn_stripe_proxy_zero_reads_total proxy READ units of unclaimed regions\n"
         "# TYPE pnfs_mds_dyn_stripe_proxy_zero_reads_total counter\n"
         "pnfs_mds_dyn_stripe_proxy_zero_reads_total %lu\n"
+        "# HELP pnfs_mds_dyn_stripe_grow_total objects grown to a new size (sentinel writes)\n"
+        "# TYPE pnfs_mds_dyn_stripe_grow_total counter\n"
+        "pnfs_mds_dyn_stripe_grow_total{outcome=\"ok\"} %lu\n"
+        "pnfs_mds_dyn_stripe_grow_total{outcome=\"failed\"} %lu\n"
         "# HELP pnfs_mds_dyn_stripe_claim_seconds_total claim wall time (sum) and count\n"
         "# TYPE pnfs_mds_dyn_stripe_claim_seconds_total counter\n"
         "pnfs_mds_dyn_stripe_claim_seconds_total %.6f\n"
@@ -2518,7 +2712,7 @@ int dyn_stripe_metrics_render(const struct dyn_stripe_ctx *ctx, char *buf,
         C(ahead_queued), C(ahead_duplicate), C(ahead_dropped), C(ahead_done),
         C(ahead_skipped), C(ahead_failed), C(ahead_cancelled),
         C(fg_wait_found), C(fg_wait_claim), C(fg_wait_timeout),
-        C(escalations), C(proxy_zero_reads),
+        C(escalations), C(proxy_zero_reads), C(grow_ok), C(grow_failed),
         (double)C(claim_ns_sum) / 1e9, C(claim_count));
 #undef C
     if (n < 0 || (size_t)n >= cap) {

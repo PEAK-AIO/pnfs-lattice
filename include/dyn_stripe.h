@@ -16,6 +16,14 @@
  * the loser of a race leaves nothing another head could read, and its
  * objects are reclaimed through the ordinary DS GC queue.
  *
+ * Object lengths: the objects of a grown region are sparse DS files
+ * written at logical file offsets, and the Linux client takes a
+ * data-server EOF as the truth for O_DIRECT reads (a read stops short
+ * at an EOF inside the file, and only stops at an EOF past the file's
+ * end).  Every object therefore ends exactly where the file's data ends
+ * on it: sized when created, grown as the catalogue size grows
+ * (dyn_stripe_size_grew) and set on SETATTR(size) (dyn_stripe_truncate).
+ *
  * Thread safety: every function is safe to call from any compound
  * worker; the context's caches are guarded by their own mutexes,
  * never held across catalogue or DS I/O.
@@ -194,6 +202,19 @@ void dyn_stripe_forget(struct dyn_stripe_ctx *ctx, uint64_t fileid);
 enum mds_status dyn_stripe_truncate(struct dyn_stripe_ctx *ctx,
                                     const struct mds_inode *inode,
                                     uint64_t new_size);
+
+/**
+ * The catalogue size of a marked inode grew from @p old_size to
+ * @p new_size (LAYOUTCOMMIT, proxy WRITE): grow every object of the
+ * published regions the growth reached to the sparse length the new
+ * size needs, so a reader never meets a data-server EOF inside the
+ * file (the Linux client ends an O_DIRECT read there).  Grow-only and
+ * safe against concurrent writers (see dyn_stripe.c, object lengths).
+ * Best effort; returns the first error after trying every object.
+ */
+enum mds_status dyn_stripe_size_grew(struct dyn_stripe_ctx *ctx,
+                                     const struct mds_inode *inode,
+                                     uint64_t old_size, uint64_t new_size);
 
 /**
  * Scrub query: is the DS object ({fileid}_{coord}_0 on @p ds_id) named

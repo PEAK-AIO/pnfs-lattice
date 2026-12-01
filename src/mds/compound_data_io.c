@@ -2499,6 +2499,16 @@ proxy_write:
 				if (wr_clear) {
 					inode.mode = wr_clear_mode;
 				}
+				/* Dynamic striping: the other objects of the
+				 * grown regions follow the new size before it
+				 * becomes visible (dyn_stripe.h); the written
+				 * unit's object was extended by the write. */
+				if (new_end > pre_write_size && cd->dyn != NULL &&
+				    dyn_flags_marked(inode.flags)) {
+					(void)dyn_stripe_size_grew(cd->dyn, &inode,
+								   pre_write_size,
+								   new_end);
+				}
 				{
 					/* setattr always bumps ctime+change;
 					 * MTIME_NOW + SIZE_EXTEND if extending.  Grow-only:

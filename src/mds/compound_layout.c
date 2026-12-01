@@ -3493,6 +3493,17 @@ enum nfs4_status op_layoutcommit(struct compound_data *cd,
 				}
 			}
 
+			/* Dynamic striping: the objects of the grown regions
+			 * follow the new size before it becomes visible, so a
+			 * reader that sees the size never meets a data-server
+			 * EOF inside the file (dyn_stripe.h).  Best effort;
+			 * the engine logs a DS it cannot reach. */
+			if (size_grew && cd->dyn != NULL &&
+			    dyn_flags_marked(lc_inode.flags)) {
+				(void)dyn_stripe_size_grew(cd->dyn, &lc_inode,
+							   old_size, new_size);
+			}
+
 			if (merged_mask != 0) {
 				st = cat_setattr(cd,
 					cd->current_fh.fileid,
