@@ -39,6 +39,7 @@
 #define DYN_PUBLISH_RESENDS      3U      /* INDOUBT re-sends of one record */
 #define DYN_EWMA_SHIFT           3U      /* pre-claim time average */
 #define DYN_FLEET_RECHECK_NS     5000000000ULL  /* fleet gate re-check */
+#define DYN_FLEET_ABSENT_NS      600000000000ULL /* absent head still counts */
 #define DYN_FORMAT_VERSION       1U      /* on-disk format this build knows */
 #define DYN_XATTR_INCOMPAT       DYN_XATTR_PREFIX "incompat"
 #define DYN_XATTR_AWARE_FMT      DYN_XATTR_PREFIX "aware.%u"
@@ -138,6 +139,15 @@ struct dyn_stripe_ctx {
     _Atomic bool        fleet_aware;
     _Atomic uint64_t    fleet_checked_ns;
     _Atomic uint32_t    fleet_blocking_id;
+    /* Heads seen in the registry and when (fleet_lock).  A head that
+     * deregistered (clean restart) is absent for the length of its
+     * start-up; it keeps blocking the gate until it is back and aware,
+     * or has been gone longer than DYN_FLEET_ABSENT_NS (decommissioned). */
+    struct {
+        uint32_t mds_id;
+        uint64_t last_seen_ns;
+    }                   fleet_seen[MDS_MAX_NODES];
+    uint32_t            fleet_seen_count;
 
     /* Schedules of other codes seen on inodes (fetched lazily). */
     pthread_mutex_t     sched_lock;
@@ -328,7 +338,43 @@ struct fleet_scan {
     struct dyn_stripe_ctx *ctx;
     bool                   all_aware;
     uint32_t               blocking_id;
+    uint64_t               now;
 };
+
+/* Remember that @p mds_id is in the registry now (fleet_lock held). */
+static void fleet_seen_note(struct dyn_stripe_ctx *ctx, uint32_t mds_id,
+                            uint64_t now)
+{
+    uint32_t i;
+
+    for (i = 0; i < ctx->fleet_seen_count; i++) {
+        if (ctx->fleet_seen[i].mds_id == mds_id) {
+            ctx->fleet_seen[i].last_seen_ns = now;
+            return;
+        }
+    }
+    if (ctx->fleet_seen_count < MDS_MAX_NODES) {
+        ctx->fleet_seen[ctx->fleet_seen_count].mds_id = mds_id;
+        ctx->fleet_seen[ctx->fleet_seen_count].last_seen_ns = now;
+        ctx->fleet_seen_count++;
+    }
+}
+
+/* A head seen within DYN_FLEET_ABSENT_NS that the scan did not list
+ * (fleet_lock held): 0 when none, else its id. */
+static uint32_t fleet_seen_missing(const struct dyn_stripe_ctx *ctx,
+                                   uint64_t now)
+{
+    uint32_t i;
+
+    for (i = 0; i < ctx->fleet_seen_count; i++) {
+        if (ctx->fleet_seen[i].last_seen_ns != now &&
+            now - ctx->fleet_seen[i].last_seen_ns < DYN_FLEET_ABSENT_NS) {
+            return ctx->fleet_seen[i].mds_id;
+        }
+    }
+    return 0;
+}
 
 static int fleet_node_cb(uint32_t mds_id, uint64_t boot_epoch,
                          const char *hostname, uint16_t nfs_port,
@@ -345,6 +391,7 @@ static int fleet_node_cb(uint32_t mds_id, uint64_t boot_epoch,
     (void)nfs_port;
     (void)grpc_port;
     (void)last_heartbeat_ns;
+    fleet_seen_note(fs->ctx, mds_id, fs->now);
     (void)snprintf(name, sizeof(name), DYN_XATTR_AWARE_FMT, (unsigned)mds_id);
     if (mds_cat_xattr_get(fs->ctx->deps.cat, MDS_FILEID_ROOT, name, &val,
                           &len) == MDS_OK) {
@@ -354,15 +401,49 @@ static int fleet_node_cb(uint32_t mds_id, uint64_t boot_epoch,
     if (!aware) {
         fs->all_aware = false;
         fs->blocking_id = mds_id;
-        return 1;
     }
     return 0;
 }
 
+/* One scan of the registry (fleet_lock held).  Any failure to evaluate
+ * counts as "not aware" (fail closed). */
+static void fleet_scan_now(struct dyn_stripe_ctx *ctx, uint64_t now,
+                           struct fleet_scan *fs)
+{
+    uint32_t missing;
+
+    fs->ctx = ctx;
+    fs->all_aware = true;
+    fs->blocking_id = 0;
+    fs->now = now;
+    if (mds_cluster_node_list(ctx->deps.cat, fleet_node_cb, fs) != MDS_OK) {
+        fs->all_aware = false;
+        return;
+    }
+    missing = fleet_seen_missing(ctx, now);
+    if (fs->all_aware && missing != 0U) {
+        fs->all_aware = false;
+        fs->blocking_id = missing;
+    }
+}
+
+static void fleet_log_transition(bool aware, uint32_t blocking_id)
+{
+    if (aware) {
+        MDS_LOG_INFO(LOG_COMP_MDS,
+                     "dyn_stripe: fleet gate open (every registered head is "
+                     "aware)");
+    } else {
+        MDS_LOG_WARN(LOG_COMP_MDS,
+                     "dyn_stripe: fleet gate closed (head %u is not aware, "
+                     "absent, or the registry is unreadable)",
+                     (unsigned)blocking_id);
+    }
+}
+
 /* Re-evaluate the fleet when the cached answer is older than the
  * re-check interval.  Only one thread re-checks; the others keep
- * using the cached answer.  Any failure to evaluate counts as "not
- * aware" (fail closed). */
+ * using the cached answer. */
 static void fleet_refresh(struct dyn_stripe_ctx *ctx)
 {
     struct fleet_scan fs;
@@ -380,24 +461,10 @@ static void fleet_refresh(struct dyn_stripe_ctx *ctx)
     if (pthread_mutex_trylock(&ctx->fleet_lock) != 0) {
         return;
     }
-    fs.ctx = ctx;
-    fs.all_aware = true;
-    fs.blocking_id = 0;
-    if (mds_cluster_node_list(ctx->deps.cat, fleet_node_cb, &fs) != MDS_OK) {
-        fs.all_aware = false;
-    }
+    fleet_scan_now(ctx, now, &fs);
     if (fs.all_aware !=
         atomic_load_explicit(&ctx->fleet_aware, memory_order_relaxed)) {
-        if (fs.all_aware) {
-            MDS_LOG_INFO(LOG_COMP_MDS,
-                         "dyn_stripe: fleet gate open (every registered head "
-                         "is aware)");
-        } else {
-            MDS_LOG_WARN(LOG_COMP_MDS,
-                         "dyn_stripe: fleet gate closed (head %u is not "
-                         "aware or the registry is unreadable)",
-                         (unsigned)fs.blocking_id);
-        }
+        fleet_log_transition(fs.all_aware, fs.blocking_id);
     }
     atomic_store_explicit(&ctx->fleet_blocking_id, fs.blocking_id,
                           memory_order_relaxed);
