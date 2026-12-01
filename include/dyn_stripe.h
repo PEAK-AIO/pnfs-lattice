@@ -132,7 +132,9 @@ enum mds_status dyn_stripe_region_get(struct dyn_stripe_ctx *ctx,
  * segment (region and grant offset -- a region's lead split is two
  * different segments) within the configured window, in which case the
  * caller should answer NFS4ERR_DELAY instead of minting it again.
- * dyn_stripe_grant_note() records an answer.
+ * dyn_stripe_grant_note() records an answer.  The Linux client retries
+ * a DELAYed LAYOUTGET as the same RPC after 100 ms, doubling on every
+ * further DELAY, so the window must stay below that first retry.
  */
 bool dyn_stripe_grant_recent(struct dyn_stripe_ctx *ctx, uint64_t clientid,
                              uint64_t fileid, uint32_t region,

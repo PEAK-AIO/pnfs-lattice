@@ -678,7 +678,11 @@ enum mds_status mds_config_load(const char *path, struct mds_config *cfg)
     cfg->dyn_stripe.stream_parallelism = 12;
     cfg->dyn_stripe.pool_depth = 0;
     cfg->dyn_stripe.pool_batch = 4;
-    cfg->dyn_stripe.layout_recent_ttl_ms = 1000;
+    /* Below the Linux client's first NFS4ERR_DELAY retry (100 ms): a
+     * duplicate LAYOUTGET answered DELAY is retried as the same RPC, and
+     * a window longer than the retry interval makes the retries back off
+     * exponentially (measured 257 s for 32 readers with 1000 ms). */
+    cfg->dyn_stripe.layout_recent_ttl_ms = 100;
     cfg->dyn_stripe.scrub_enabled = false;
     cfg->dyn_stripe.scrub_interval_sec = 3600;
     cfg->dyn_stripe.scrub_grace_sec = 600;

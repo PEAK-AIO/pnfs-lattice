@@ -1116,7 +1116,9 @@ struct mds_config {
      *   stream_parallelism    1..16 concurrent binds of one job (12)
      *   pool_depth            standing prepared objects (0 = pool off)
      *   pool_batch            objects per pool batch, 1..16 (4)
-     *   layout_recent_ttl_ms  duplicate-grant guard window (1000)
+     *   layout_recent_ttl_ms  duplicate-grant guard window (100; keep it
+     *                         below the Linux client's 100 ms first
+     *                         NFS4ERR_DELAY retry)
      *   scrub_enabled         private-object scrub (false)
      *   scrub_interval_sec    scrub period (3600)
      *   scrub_grace_sec       minimum object age before reclaim (600)

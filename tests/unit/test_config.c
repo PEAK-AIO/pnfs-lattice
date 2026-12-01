@@ -481,7 +481,7 @@ static void test_dyn_stripe_defaults(void)
     ASSERT_EQ((int)cfg.dyn_stripe.stream_parallelism, 12);
     ASSERT_EQ((int)cfg.dyn_stripe.pool_depth, 0);
     ASSERT_EQ((int)cfg.dyn_stripe.pool_batch, 4);
-    ASSERT_EQ((int)cfg.dyn_stripe.layout_recent_ttl_ms, 1000);
+    ASSERT_EQ((int)cfg.dyn_stripe.layout_recent_ttl_ms, 100);
     ASSERT_EQ(cfg.dyn_stripe.scrub_enabled, false);
     ASSERT_EQ((int)cfg.dyn_stripe.scrub_interval_sec, 3600);
     ASSERT_EQ((int)cfg.dyn_stripe.scrub_grace_sec, 600);
