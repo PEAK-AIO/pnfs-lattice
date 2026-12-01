@@ -305,7 +305,7 @@ uint32_t dyn_region_of(const struct dyn_geom *geom, uint64_t offset)
         return 0U;
     }
     for (k = 1; k + 1U < count; k++) {
-        uint64_t end;
+        uint64_t end = UINT64_MAX;
 
         (void)dyn_region_bounds(geom, k, NULL, &end, NULL);
         if (offset < end) {
