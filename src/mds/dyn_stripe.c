@@ -556,6 +556,9 @@ static bool fault_take(struct dyn_stripe_ctx *ctx, enum dyn_fault_kind kind)
 
 static void fault_arm_from_env(struct dyn_stripe_ctx *ctx)
 {
+    /* Read once at engine creation, before its workers exist; nothing
+     * in the daemon modifies the environment. */
+    /* NOLINTNEXTLINE(concurrency-mt-unsafe) */
     const char *spec = getenv("PNFS_DYN_STRIPE_FAULT");
     enum dyn_fault_kind kind = DYN_FAULT_NONE;
     uint32_t count = 0;
@@ -1484,6 +1487,70 @@ static enum mds_status publish_settle_exists(struct dyn_stripe_ctx *ctx,
     return MDS_OK;
 }
 
+/* One conditional insert, with the test-only faults (dyn_stripe.h)
+ * that stand in for a definite failure and a lost reply. */
+static enum mds_status publish_insert_once(struct dyn_stripe_ctx *ctx,
+                                           uint64_t fileid, uint32_t region,
+                                           const char *name,
+                                           const uint8_t *wire, uint32_t len,
+                                           const struct mds_xattr_guard *guard)
+{
+    enum mds_status st;
+
+    if (fault_take(ctx, DYN_FAULT_PUBLISH_IO)) {
+        MDS_LOG_WARN(LOG_COMP_MDS,
+                     "dyn_stripe: TEST FAULT publish_io: region %u of inode "
+                     "%llu", (unsigned)region, (unsigned long long)fileid);
+        return MDS_ERR_IO;
+    }
+    st = mds_cat_xattr_insert_if_absent(ctx->deps.cat, NULL, fileid, name,
+                                        wire, len, guard);
+    if (st == MDS_OK && fault_take(ctx, DYN_FAULT_LOST_REPLY)) {
+        /* The row is there, the reply is reported lost. */
+        MDS_LOG_WARN(LOG_COMP_MDS,
+                     "dyn_stripe: TEST FAULT lost_reply: region %u of inode "
+                     "%llu inserted, reported INDOUBT", (unsigned)region,
+                     (unsigned long long)fileid);
+        st = MDS_ERR_INDOUBT;
+    }
+    return st;
+}
+
+/* The conditional insert of a record with the INDOUBT re-sends.
+ * Returns the catalogue's answer: OK, EXISTS, STALE, INDOUBT (after the
+ * re-sends), IO; DELAY for a simulated crash before the insert. */
+static enum mds_status publish_insert(struct dyn_stripe_ctx *ctx,
+                                      uint64_t fileid, uint32_t region,
+                                      const char *name, const uint8_t *wire,
+                                      uint32_t len)
+{
+    struct mds_xattr_guard guard;
+    enum mds_status st = MDS_ERR_IO;
+    uint32_t resend;
+
+    guard.required_type = (uint8_t)MDS_FTYPE_REG;
+    guard.required_flags = MDS_IFLAG_DYN_STRIPE;
+    guard.forbidden_flags = MDS_IFLAG_DELETE_PENDING | MDS_IFLAG_UNLINK_ORPHAN;
+    if (fault_take(ctx, DYN_FAULT_BEFORE_PUBLISH)) {
+        /* As if this head had died before the insert: unknown outcome,
+         * nothing written, the objects left for the scrub. */
+        MDS_LOG_WARN(LOG_COMP_MDS,
+                     "dyn_stripe: TEST FAULT before_publish: region %u of "
+                     "inode %llu left unpublished", (unsigned)region,
+                     (unsigned long long)fileid);
+        return MDS_ERR_DELAY;
+    }
+    for (resend = 0; resend <= DYN_PUBLISH_RESENDS; resend++) {
+        st = publish_insert_once(ctx, fileid, region, name, wire, len,
+                                 &guard);
+        if (st != MDS_ERR_INDOUBT) {
+            break;
+        }
+        counter_add(&ctx->c.publish_indoubt, 1);
+    }
+    return st;
+}
+
 /*
  * Publish @p rec.  On success *@p rec_out is the record now in force
  * (the candidate, or the adopted stored one); objects the candidate
@@ -1499,9 +1566,7 @@ static enum mds_status publish(struct dyn_stripe_ctx *ctx,
     char name[DYN_XATTR_NAME_MAX];
     uint8_t *wire;
     uint32_t len;
-    struct mds_xattr_guard guard;
-    enum mds_status st = MDS_ERR_IO;
-    uint32_t resend;
+    enum mds_status st;
 
     *rec_out = NULL;
     len = dyn_record_wire_len(rec);
@@ -1516,45 +1581,7 @@ static enum mds_status publish(struct dyn_stripe_ctx *ctx,
         free(wire);
         return MDS_ERR_INVAL;
     }
-    guard.required_type = (uint8_t)MDS_FTYPE_REG;
-    guard.required_flags = MDS_IFLAG_DYN_STRIPE;
-    guard.forbidden_flags = MDS_IFLAG_DELETE_PENDING | MDS_IFLAG_UNLINK_ORPHAN;
-    if (fault_take(ctx, DYN_FAULT_BEFORE_PUBLISH)) {
-        /* Test only: as if this head had died before the insert.  The
-         * outcome is unknown to the caller (DELAY), nothing is written,
-         * the objects are left for the scrub. */
-        MDS_LOG_WARN(LOG_COMP_MDS,
-                     "dyn_stripe: TEST FAULT before_publish: region %u of "
-                     "inode %llu left unpublished", (unsigned)rec->region,
-                     (unsigned long long)inode->fileid);
-        free(wire);
-        return MDS_ERR_DELAY;
-    }
-    for (resend = 0; resend <= DYN_PUBLISH_RESENDS; resend++) {
-        if (fault_take(ctx, DYN_FAULT_PUBLISH_IO)) {
-            MDS_LOG_WARN(LOG_COMP_MDS,
-                         "dyn_stripe: TEST FAULT publish_io: region %u of "
-                         "inode %llu", (unsigned)rec->region,
-                         (unsigned long long)inode->fileid);
-            st = MDS_ERR_IO;
-            break;
-        }
-        st = mds_cat_xattr_insert_if_absent(ctx->deps.cat, NULL, inode->fileid,
-                                            name, wire, len, &guard);
-        if (st == MDS_OK && fault_take(ctx, DYN_FAULT_LOST_REPLY)) {
-            /* Test only: the row is there, the reply is reported lost. */
-            MDS_LOG_WARN(LOG_COMP_MDS,
-                         "dyn_stripe: TEST FAULT lost_reply: region %u of "
-                         "inode %llu inserted, reported INDOUBT",
-                         (unsigned)rec->region,
-                         (unsigned long long)inode->fileid);
-            st = MDS_ERR_INDOUBT;
-        }
-        if (st != MDS_ERR_INDOUBT) {
-            break;
-        }
-        counter_add(&ctx->c.publish_indoubt, 1);
-    }
+    st = publish_insert(ctx, inode->fileid, rec->region, name, wire, len);
     free(wire);
 
     if (st == MDS_OK) {
