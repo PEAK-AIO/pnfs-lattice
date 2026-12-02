@@ -7030,6 +7030,14 @@ static void handle_hpc_mode_set_admin(
         send_status_resp(conn_fd, CT_MSG_HPC_MODE_SET_RESP, MDS_OK);
         return;
     }
+    /* A dynamically striped file has an immutable geometry of its own
+     * (dyn_stripe_geom.h) and cannot become HPC-Shared; the same rule
+     * the control xattr applies (hpc_shared_xattr_apply). */
+    if (enabled && inode.type == MDS_FTYPE_REG &&
+        (inode.flags & MDS_IFLAG_DYN_STRIPE) != 0U) {
+        send_status_resp(conn_fd, CT_MSG_HPC_MODE_SET_RESP, MDS_ERR_INVAL);
+        return;
+    }
 
     if (enabled) {
         inode.flags |= MDS_IFLAG_HPC_SHARED;
