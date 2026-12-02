@@ -15,6 +15,7 @@
 
 #include <pthread.h>
 #include <stdatomic.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -169,6 +170,11 @@ struct dyn_stripe_ctx {
 
     /* Claim id sequence. */
     _Atomic uint64_t    claim_seq;
+
+    /* Test-only fault injection (dyn_stripe.h); fault_left is 0 unless
+     * PNFS_DYN_STRIPE_FAULT was set at creation. */
+    enum dyn_fault_kind fault_kind;
+    _Atomic uint32_t    fault_left;
 
     /* Ahead-of-need registry and workers. */
     pthread_mutex_t     ahead_lock;
@@ -478,6 +484,100 @@ static void fleet_refresh(struct dyn_stripe_ctx *ctx)
 
 static void *ahead_worker_main(void *arg);
 
+/* --- test-only fault injection (dyn_stripe.h) --------------------------- */
+
+bool dyn_stripe_fault_parse(const char *spec, enum dyn_fault_kind *kind,
+                            uint32_t *count)
+{
+    static const struct {
+        const char         *name;
+        enum dyn_fault_kind kind;
+    } kinds[] = {
+        { "lost_reply",     DYN_FAULT_LOST_REPLY },
+        { "before_publish", DYN_FAULT_BEFORE_PUBLISH },
+        { "publish_io",     DYN_FAULT_PUBLISH_IO },
+    };
+    const char *colon;
+    char *end = NULL;
+    unsigned long n;
+    size_t i;
+
+    if (spec == NULL || kind == NULL || count == NULL) {
+        return false;
+    }
+    *kind = DYN_FAULT_NONE;
+    *count = 0;
+    colon = strchr(spec, ':');
+    if (colon == NULL || colon == spec || colon[1] == '\0') {
+        return false;
+    }
+    for (i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
+        size_t len = strlen(kinds[i].name);
+
+        if ((size_t)(colon - spec) == len &&
+            strncmp(spec, kinds[i].name, len) == 0) {
+            *kind = kinds[i].kind;
+            break;
+        }
+    }
+    if (*kind == DYN_FAULT_NONE) {
+        return false;
+    }
+    errno = 0;
+    n = strtoul(colon + 1, &end, 10);
+    if (errno != 0 || end == colon + 1 || *end != '\0' || n == 0U ||
+        n > 1000U) {
+        *kind = DYN_FAULT_NONE;
+        return false;
+    }
+    *count = (uint32_t)n;
+    return true;
+}
+
+/* Consume one injected fault of @p kind; false when none is armed. */
+static bool fault_take(struct dyn_stripe_ctx *ctx, enum dyn_fault_kind kind)
+{
+    uint32_t left;
+
+    if (ctx->fault_kind != kind) {
+        return false;
+    }
+    left = atomic_load_explicit(&ctx->fault_left, memory_order_relaxed);
+    while (left > 0U) {
+        if (atomic_compare_exchange_weak_explicit(&ctx->fault_left, &left,
+                                                  left - 1U,
+                                                  memory_order_relaxed,
+                                                  memory_order_relaxed)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void fault_arm_from_env(struct dyn_stripe_ctx *ctx)
+{
+    const char *spec = getenv("PNFS_DYN_STRIPE_FAULT");
+    enum dyn_fault_kind kind = DYN_FAULT_NONE;
+    uint32_t count = 0;
+
+    ctx->fault_kind = DYN_FAULT_NONE;
+    atomic_store(&ctx->fault_left, 0U);
+    if (spec == NULL || spec[0] == '\0') {
+        return;
+    }
+    if (!dyn_stripe_fault_parse(spec, &kind, &count)) {
+        MDS_LOG_WARN(LOG_COMP_MDS,
+                     "dyn_stripe: PNFS_DYN_STRIPE_FAULT '%s' not understood; "
+                     "no fault armed", spec);
+        return;
+    }
+    ctx->fault_kind = kind;
+    atomic_store(&ctx->fault_left, count);
+    MDS_LOG_WARN(LOG_COMP_MDS,
+                 "dyn_stripe: TEST FAULT armed: %s x %u (publish path)", spec,
+                 (unsigned)count);
+}
+
 /* The static gate: geometry, backend, owner mode, schedule, format.
  * Returns a catalogue error only when the schedule could not be
  * checked (the context is not usable then). */
@@ -596,6 +696,7 @@ enum mds_status dyn_stripe_create(const struct mds_config *cfg,
     pthread_cond_init(&ctx->ahead_done_cond, NULL);
     pthread_mutex_init(&ctx->fleet_lock, NULL);
     atomic_store(&ctx->claim_seq, 1U);
+    fault_arm_from_env(ctx);
 
     st = gate_decide(ctx, cfg);
     if (st != MDS_OK) {
@@ -1418,9 +1519,37 @@ static enum mds_status publish(struct dyn_stripe_ctx *ctx,
     guard.required_type = (uint8_t)MDS_FTYPE_REG;
     guard.required_flags = MDS_IFLAG_DYN_STRIPE;
     guard.forbidden_flags = MDS_IFLAG_DELETE_PENDING | MDS_IFLAG_UNLINK_ORPHAN;
+    if (fault_take(ctx, DYN_FAULT_BEFORE_PUBLISH)) {
+        /* Test only: as if this head had died before the insert.  The
+         * outcome is unknown to the caller (DELAY), nothing is written,
+         * the objects are left for the scrub. */
+        MDS_LOG_WARN(LOG_COMP_MDS,
+                     "dyn_stripe: TEST FAULT before_publish: region %u of "
+                     "inode %llu left unpublished", (unsigned)rec->region,
+                     (unsigned long long)inode->fileid);
+        free(wire);
+        return MDS_ERR_DELAY;
+    }
     for (resend = 0; resend <= DYN_PUBLISH_RESENDS; resend++) {
+        if (fault_take(ctx, DYN_FAULT_PUBLISH_IO)) {
+            MDS_LOG_WARN(LOG_COMP_MDS,
+                         "dyn_stripe: TEST FAULT publish_io: region %u of "
+                         "inode %llu", (unsigned)rec->region,
+                         (unsigned long long)inode->fileid);
+            st = MDS_ERR_IO;
+            break;
+        }
         st = mds_cat_xattr_insert_if_absent(ctx->deps.cat, NULL, inode->fileid,
                                             name, wire, len, &guard);
+        if (st == MDS_OK && fault_take(ctx, DYN_FAULT_LOST_REPLY)) {
+            /* Test only: the row is there, the reply is reported lost. */
+            MDS_LOG_WARN(LOG_COMP_MDS,
+                         "dyn_stripe: TEST FAULT lost_reply: region %u of "
+                         "inode %llu inserted, reported INDOUBT",
+                         (unsigned)rec->region,
+                         (unsigned long long)inode->fileid);
+            st = MDS_ERR_INDOUBT;
+        }
         if (st != MDS_ERR_INDOUBT) {
             break;
         }

@@ -15,6 +15,7 @@
 
 #include "pnfs_mds.h"
 #include "dyn_stripe_geom.h"
+#include "dyn_stripe.h"
 
 static int passed;
 static int failed;
@@ -608,6 +609,42 @@ static void test_record_dup_and_fh_variety(void)
     passed++;
 }
 
+/* ---- test-only fault specification (dyn_stripe.h) ---------------------- */
+
+static void test_fault_spec(void)
+{
+    enum dyn_fault_kind kind = DYN_FAULT_PUBLISH_IO;
+    uint32_t count = 99;
+
+    fprintf(stdout, "  fault_spec:                       ");
+    ASSERT_TRUE(dyn_stripe_fault_parse("lost_reply:1", &kind, &count));
+    ASSERT_EQ(kind, DYN_FAULT_LOST_REPLY);
+    ASSERT_EQ(count, 1U);
+    ASSERT_TRUE(dyn_stripe_fault_parse("before_publish:3", &kind, &count));
+    ASSERT_EQ(kind, DYN_FAULT_BEFORE_PUBLISH);
+    ASSERT_EQ(count, 3U);
+    ASSERT_TRUE(dyn_stripe_fault_parse("publish_io:1000", &kind, &count));
+    ASSERT_EQ(kind, DYN_FAULT_PUBLISH_IO);
+    ASSERT_EQ(count, 1000U);
+    /* Rejected: unknown kind, missing or bad count, zero, too many,
+     * trailing text, no colon, NULL. */
+    ASSERT_TRUE(!dyn_stripe_fault_parse("bind_fail:1", &kind, &count));
+    ASSERT_EQ(kind, DYN_FAULT_NONE);
+    ASSERT_EQ(count, 0U);
+    ASSERT_TRUE(!dyn_stripe_fault_parse("lost_reply:", &kind, &count));
+    ASSERT_TRUE(!dyn_stripe_fault_parse("lost_reply:x", &kind, &count));
+    ASSERT_TRUE(!dyn_stripe_fault_parse("lost_reply:0", &kind, &count));
+    ASSERT_TRUE(!dyn_stripe_fault_parse("lost_reply:1001", &kind, &count));
+    ASSERT_TRUE(!dyn_stripe_fault_parse("lost_reply:1x", &kind, &count));
+    ASSERT_TRUE(!dyn_stripe_fault_parse("lost_reply", &kind, &count));
+    ASSERT_TRUE(!dyn_stripe_fault_parse(":1", &kind, &count));
+    ASSERT_TRUE(!dyn_stripe_fault_parse("lost_replyx:1", &kind, &count));
+    ASSERT_TRUE(!dyn_stripe_fault_parse(NULL, &kind, &count));
+    ASSERT_TRUE(!dyn_stripe_fault_parse("lost_reply:1", NULL, &count));
+    fprintf(stdout, "PASS\n");
+    passed++;
+}
+
 int main(void)
 {
     fprintf(stdout, "test_dyn_stripe_geom:\n");
@@ -626,6 +663,7 @@ int main(void)
     test_record_round_trip();
     test_record_rejects();
     test_record_dup_and_fh_variety();
+    test_fault_spec();
     fprintf(stdout, "%d passed, %d failed\n", passed, failed);
     return failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

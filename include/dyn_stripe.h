@@ -71,6 +71,31 @@ enum mds_status dyn_stripe_create(const struct mds_config *cfg,
 void dyn_stripe_destroy(struct dyn_stripe_ctx *ctx);
 
 /**
+ * Test-only fault injection in the publish path, armed by the
+ * environment variable PNFS_DYN_STRIPE_FAULT="<kind>:<count>" read once
+ * by dyn_stripe_create() (never set in production; inert otherwise):
+ *   lost_reply      the record is inserted but the reply is reported
+ *                   lost (INDOUBT): the engine re-sends and must settle
+ *                   on EXISTS / identical without a second set of objects;
+ *   before_publish  the claimer stops before the insert with an unknown
+ *                   outcome (a crash right before publishing): no record,
+ *                   the claim's objects become orphans for the scrub;
+ *   publish_io      the insert fails definitively: the claim's own new
+ *                   objects are queued for GC at once.
+ * <count> faults are injected, then the hook is inert again.  The parser
+ * is exported for the unit test.
+ */
+enum dyn_fault_kind {
+    DYN_FAULT_NONE = 0,
+    DYN_FAULT_LOST_REPLY,
+    DYN_FAULT_BEFORE_PUBLISH,
+    DYN_FAULT_PUBLISH_IO
+};
+
+bool dyn_stripe_fault_parse(const char *spec, enum dyn_fault_kind *kind,
+                            uint32_t *count);
+
+/**
  * True when new files may be created dynamically striped: the feature
  * is on, the start-up checks passed, and (fleet gate) every head in the
  * node registry has announced an aware build.  Reads the cached fleet
