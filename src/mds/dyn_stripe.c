@@ -105,6 +105,7 @@ struct dyn_counters {
     _Atomic uint64_t grow_ok;
     _Atomic uint64_t grow_failed;
     _Atomic uint64_t grow_skipped;
+    _Atomic uint64_t grow_allocated;   /* unsafe sentinel: fallocate instead */
     _Atomic uint64_t claim_ns_sum;
     _Atomic uint64_t claim_count;
 };
@@ -1264,10 +1265,16 @@ static void gc_object(struct dyn_stripe_ctx *ctx, uint64_t fileid,
  *     already wrote into the same object.  sentinel_safe() therefore
  *     proves before every write that the unit at the sentinel offset
  *     belongs to another object, and the byte is not written when it
- *     cannot: that object then stays one unit short, so an O_DIRECT read
- *     of that single never-written unit may come back short, which is
+ *     cannot.  What is still safe then is an allocation that never
+ *     writes a byte (mds_proxy_extend_ds_file: fallocate over the last
+ *     byte of the needed length, which only extends the object's end
+ *     and leaves every byte already there alone); it is tried where the
+ *     DS mount offers it (NFSv4.2 ALLOCATE), and without it (NFSv3
+ *     mounts) that object stays one unit short, so an O_DIRECT read of
+ *     that single never-written unit may come back short, which is
  *     what every system without object sizing does, and no data can be
- *     touched.
+ *     touched.  Each outcome is counted (grow_total: ok / allocated /
+ *     skipped / failed).
  * SETATTR(size) is the one path that sets lengths exactly, in both
  * directions (dyn_stripe_truncate).
  */
@@ -1327,7 +1334,8 @@ static bool sentinel_safe(struct dyn_stripe_ctx *ctx,
 }
 
 /* The sentinel of (@p region, @p s) at @p need, when it is proven safe
- * (sentinel_safe); a skipped write is counted and is not an error. */
+ * (sentinel_safe).  Otherwise an allocation that writes no byte, where
+ * the mount offers one; a skip is counted and is not an error. */
 static enum mds_status sentinel_write(struct dyn_stripe_ctx *ctx,
                                       const struct dyn_geom *geom,
                                       uint64_t fileid, uint32_t region,
@@ -1338,6 +1346,20 @@ static enum mds_status sentinel_write(struct dyn_stripe_ctx *ctx,
     enum mds_status st;
 
     if (!sentinel_safe(ctx, geom, fileid, region, s, slot, need)) {
+        st = mds_proxy_extend_ds_file(ctx->deps.proxy, slot->ds_id, fileid,
+                                      slot->coord, 0U, need);
+        if (st == MDS_OK) {
+            counter_add(&ctx->c.grow_allocated, 1);
+            return MDS_OK;
+        }
+        if (st != MDS_ERR_NOSUPPORT) {
+            MDS_LOG_WARN(LOG_COMP_MDS,
+                         "dyn_stripe: allocating %llu_%u_0 on ds %u to %llu "
+                         "failed (%d); object left short",
+                         (unsigned long long)fileid, (unsigned)slot->coord,
+                         (unsigned)slot->ds_id, (unsigned long long)need,
+                         (int)st);
+        }
         counter_add(&ctx->c.grow_skipped, 1);
         return MDS_OK;
     }
@@ -3009,11 +3031,13 @@ int dyn_stripe_metrics_render(const struct dyn_stripe_ctx *ctx, char *buf,
         "# HELP pnfs_mds_dyn_stripe_proxy_zero_reads_total proxy READ units of unclaimed regions\n"
         "# TYPE pnfs_mds_dyn_stripe_proxy_zero_reads_total counter\n"
         "pnfs_mds_dyn_stripe_proxy_zero_reads_total %lu\n"
-        "# HELP pnfs_mds_dyn_stripe_grow_total objects grown to a new size (sentinel writes)\n"
+        "# HELP pnfs_mds_dyn_stripe_grow_total objects grown to a new size "
+        "(sentinel writes; allocated = fallocate where the byte may not be written)\n"
         "# TYPE pnfs_mds_dyn_stripe_grow_total counter\n"
         "pnfs_mds_dyn_stripe_grow_total{outcome=\"ok\"} %lu\n"
         "pnfs_mds_dyn_stripe_grow_total{outcome=\"failed\"} %lu\n"
         "pnfs_mds_dyn_stripe_grow_total{outcome=\"skipped\"} %lu\n"
+        "pnfs_mds_dyn_stripe_grow_total{outcome=\"allocated\"} %lu\n"
         "# HELP pnfs_mds_dyn_stripe_claim_seconds_total claim wall time (sum) and count\n"
         "# TYPE pnfs_mds_dyn_stripe_claim_seconds_total counter\n"
         "pnfs_mds_dyn_stripe_claim_seconds_total %.6f\n"
@@ -3028,7 +3052,7 @@ int dyn_stripe_metrics_render(const struct dyn_stripe_ctx *ctx, char *buf,
         C(ahead_skipped), C(ahead_failed), C(ahead_cancelled),
         C(fg_wait_found), C(fg_wait_claim), C(fg_wait_timeout),
         C(escalations), C(proxy_zero_reads), C(grow_ok), C(grow_failed),
-        C(grow_skipped),
+        C(grow_skipped), C(grow_allocated),
         (double)C(claim_ns_sum) / 1e9, C(claim_count));
 #undef C
     if (n < 0 || (size_t)n >= cap) {

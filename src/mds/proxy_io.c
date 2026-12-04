@@ -3044,6 +3044,66 @@ enum mds_status mds_proxy_mount_path(const struct mds_proxy_ctx *ctx,
 }
 
 /*
+ * Make a DS object at least @p length bytes long without writing a byte
+ * (fallocate(2), mode 0, over the last byte of that length): see
+ * proxy_io.h.  NFSv3 and NFSv4.0/4.1 mounts have no allocate and
+ * answer MDS_ERR_NOSUPPORT.
+ */
+enum mds_status mds_proxy_extend_ds_file(const struct mds_proxy_ctx *ctx,
+                                         uint32_t ds_id,
+                                         uint64_t fileid,
+                                         uint32_t stripe,
+                                         uint32_t mirror,
+                                         uint64_t length)
+{
+    const char *mount;
+    char file_path[MDS_MAX_PATH];
+    int fd;
+    enum mds_status st = MDS_OK;
+
+    if (ctx == NULL || length > (uint64_t)INT64_MAX) {
+        return MDS_ERR_INVAL;
+    }
+
+    MDS_PHASE_SCOPE(MDS_PHASE_DS_IO);
+
+    mount = find_mount(ctx, ds_id);
+    if (mount == NULL) {
+        return MDS_ERR_NOTFOUND;
+    }
+    if (build_ds_path(file_path, sizeof(file_path), mount,
+                      fileid, stripe, mirror) != 0) {
+        return MDS_ERR_IO;
+    }
+    fd = open(file_path, O_WRONLY);
+    if (fd < 0) {
+        return (errno == ENOENT || errno == ESTALE) ? MDS_ERR_NOTFOUND
+                                                    : MDS_ERR_IO;
+    }
+    /* The raw syscall, not posix_fallocate(): glibc emulates the latter
+     * on a file system without fallocate by WRITING zero bytes through
+     * the range, the one thing this function exists to avoid. */
+    if (length > 0U && fallocate(fd, 0, (off_t)(length - 1U), 1) != 0) {
+        switch (errno) {
+        case EOPNOTSUPP:
+        case ENOSYS:
+            st = MDS_ERR_NOSUPPORT;
+            break;
+        case ENOSPC:
+            st = MDS_ERR_NOSPC;
+            break;
+        default:
+            st = MDS_ERR_IO;
+            break;
+        }
+    }
+    if (close(fd) != 0 && st == MDS_OK) {
+        st = MDS_ERR_IO;
+    }
+    return st;
+}
+
+/*
  * Set the length of a DS object exactly (truncate(2)): growing it
  * creates a sparse tail that reads as zeros, shrinking it discards
  * bytes.  Callers decide the policy (dyn_stripe.c only ever grows an

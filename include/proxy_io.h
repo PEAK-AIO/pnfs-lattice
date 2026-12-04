@@ -547,6 +547,30 @@ enum mds_status mds_proxy_link_ds_file(const struct mds_proxy_ctx *ctx,
                                        uint64_t dst_fileid, uint32_t dst_stripe,
                                        uint32_t dst_mirror);
 
+/**
+ * Make a DS data file at least @p length bytes long without writing a
+ * byte: fallocate(2) with mode 0 over the last byte of that length,
+ * which allocates (as zeros) only what is not there and extends the
+ * end when the file is shorter; bytes already in the file are never
+ * touched, and a longer file keeps its length.  Lets the dynamic
+ * striping engine size an object where a sentinel byte may not be
+ * written (dyn_stripe.c), when the DS mount offers it: NFSv4.2
+ * (ALLOCATE) and local file systems do, NFSv3 and NFSv4.0/4.1 mounts
+ * answer MDS_ERR_NOSUPPORT and the caller does without.
+ *
+ * @return MDS_OK; MDS_ERR_NOSUPPORT when the mount cannot allocate;
+ *         MDS_ERR_NOTFOUND when the DS is not mounted or the file is
+ *         not there; MDS_ERR_NOSPC; MDS_ERR_IO (open, allocate, or a
+ *         close that reported a writeback error); MDS_ERR_INVAL for
+ *         a length above INT64_MAX.
+ */
+enum mds_status mds_proxy_extend_ds_file(const struct mds_proxy_ctx *ctx,
+                                         uint32_t ds_id,
+                                         uint64_t fileid,
+                                         uint32_t stripe,
+                                         uint32_t mirror,
+                                         uint64_t length);
+
 /** Set a DS data file to exactly @p length bytes (grow = sparse tail). */
 enum mds_status mds_proxy_truncate_ds_file_to(const struct mds_proxy_ctx *ctx,
                                               uint32_t ds_id,

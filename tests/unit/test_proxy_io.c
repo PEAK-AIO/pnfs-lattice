@@ -10,6 +10,7 @@
  */
 
 #include <dirent.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -896,6 +897,45 @@ static void test_proxy_dyn_helpers(void)
     ASSERT_EQ(mds_proxy_truncate_ds_file_to(proxy, 3, fileid + 5, 64, 0, 1), MDS_ERR_NOTFOUND);
     ASSERT_EQ(mds_proxy_truncate_ds_file_to(proxy, 3, fileid, 64, 0, UINT64_MAX),
               MDS_ERR_INVAL);
+
+    /* Extend-without-writing (fallocate): the object grows to the
+     * length, bytes already there are untouched, a longer object keeps
+     * its length, and the usual NOTFOUND / INVAL answers.  (A local
+     * directory allocates; an NFSv3 mount would answer NOSUPPORT.) */
+    {
+        char payload[4096];
+        uint8_t byte = 0xFF;
+        int wfd;
+        int rfd;
+
+        memset(payload, 'x', sizeof(payload));
+        wfd = open(path, O_WRONLY | O_TRUNC);
+        ASSERT_TRUE(wfd >= 0);
+        ASSERT_EQ(write(wfd, payload, sizeof(payload)), (ssize_t)sizeof(payload));
+        close(wfd);
+        ASSERT_EQ(mds_proxy_extend_ds_file(proxy, 3, fileid, 64, 0, 8192), MDS_OK);
+        ASSERT_EQ(stat(path, &st_b), 0);
+        ASSERT_EQ((uint64_t)st_b.st_size, 8192ULL);
+        rfd = open(path, O_RDONLY);
+        ASSERT_TRUE(rfd >= 0);
+        ASSERT_EQ(pread(rfd, &byte, 1, 4095), (ssize_t)1);
+        ASSERT_EQ(byte, (uint8_t)'x');
+        ASSERT_EQ(pread(rfd, &byte, 1, 6000), (ssize_t)1);
+        ASSERT_EQ(byte, (uint8_t)0);
+        close(rfd);
+        ASSERT_EQ(mds_proxy_extend_ds_file(proxy, 3, fileid, 64, 0, 2048), MDS_OK);
+        ASSERT_EQ(stat(path, &st_b), 0);
+        ASSERT_EQ((uint64_t)st_b.st_size, 8192ULL);
+        ASSERT_EQ(mds_proxy_extend_ds_file(proxy, 3, fileid, 64, 0, 0), MDS_OK);
+        ASSERT_EQ(mds_proxy_extend_ds_file(proxy, 3, fileid + 5, 64, 0, 1),
+                  MDS_ERR_NOTFOUND);
+        ASSERT_EQ(mds_proxy_extend_ds_file(proxy, 7, fileid, 64, 0, 1),
+                  MDS_ERR_NOTFOUND);
+        ASSERT_EQ(mds_proxy_extend_ds_file(proxy, 3, fileid, 64, 0, UINT64_MAX),
+                  MDS_ERR_INVAL);
+        ASSERT_EQ(mds_proxy_extend_ds_file(NULL, 3, fileid, 64, 0, 1),
+                  MDS_ERR_INVAL);
+    }
 
     mds_proxy_ctx_destroy(proxy);
     rm_ds_dir(ds_path);
