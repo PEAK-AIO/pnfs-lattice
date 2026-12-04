@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <assert.h>
 #include <unistd.h>
 
@@ -31,6 +32,7 @@
 #include "ds_io_limits.h"
 #include "mds_metrics.h"
 #include "dyn_stripe.h"
+#include "object_length.h"
 
 /* -----------------------------------------------------------------------
  * Test helpers
@@ -4749,6 +4751,178 @@ static void test_write_then_getattr_sees_new_size(void)
 
 
 /* -----------------------------------------------------------------------
+ * test_setattr_shrink_sizes_object_first -- with object_length_sync on,
+ * a shrinking SETATTR(size) of an inline single-stripe file cuts the DS
+ * object before the catalogue takes the smaller size, a growing one
+ * extends it afterwards (sparse), and a shrink whose object cannot be
+ * sized (DS not mounted) is refused with NFS4ERR_DELAY, size unchanged.
+ * ----------------------------------------------------------------------- */
+
+static struct nfs4_op mk_setattr_size(uint64_t size)
+{
+	struct nfs4_op op;
+
+	memset(&op, 0, sizeof(op));
+	op.opnum = OP_SETATTR;
+	op.arg.setattr.mask = MDS_ATTR_SIZE;
+	op.arg.setattr.attrs.size = size;
+	return op;
+}
+
+static int64_t ds_object_len(const char *ds_path, uint64_t fileid)
+{
+	char object_path[4200];
+	struct stat sb;
+
+	snprintf(object_path, sizeof(object_path), "%s/data/%llu_0_0",
+		 ds_path, (unsigned long long)fileid);
+	if (stat(object_path, &sb) != 0) {
+		return -1;
+	}
+	return (int64_t)sb.st_size;
+}
+
+static enum nfs4_status setattr_size_via_compound(struct compound_data *cd,
+						  struct mds_proxy_ctx *proxy,
+						  struct object_length_ctx *olen,
+						  uint64_t fileid, uint64_t size)
+{
+	struct nfs4_op ops[3];
+	struct nfs4_result res[3];
+	uint32_t n;
+
+	memset(res, 0, sizeof(res));
+	compound_init(cd);
+	cd->cat = g_test_cat;
+	cd->prealloc = g_prealloc;
+	cd->proxy = proxy;
+	cd->olen = olen;
+	ops[0] = mk_sequence();
+	ops[1] = mk_putfh(fileid);
+	ops[2] = mk_setattr_size(size);
+	n = compound_process(cd, ops, res, 3);
+	if (n != 3) {
+		return NFS4ERR_SERVERFAULT;
+	}
+	return res[2].status;
+}
+
+static void test_setattr_shrink_sizes_object_first(void)
+{
+	struct compound_data cd;
+	struct nfs4_op ops[4];
+	struct nfs4_result res[4];
+	memset(res, 0, sizeof(res));
+	struct mds_catalogue *db;
+	struct mds_proxy_ctx *proxy;
+	struct object_length_ctx *olen = NULL;
+	struct mds_config cfg;
+	struct mds_inode inode;
+	char *path, *ds_path;
+	uint64_t file_fid;
+	uint32_t n;
+
+	db = open_test_db(&path);
+	ds_path = make_ds_tmpdir();
+	ASSERT_EQ(mds_proxy_ctx_create(&proxy), MDS_OK);
+	ASSERT_EQ(mds_proxy_mount_set(proxy, 1, ds_path), MDS_OK);
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.object_length_sync = true;
+	cfg.hpc_xdr_form = MDS_HPC_XDR_FORM_AUTO;
+	ASSERT_EQ(object_length_create(&cfg, g_test_cat, proxy, &olen), MDS_OK);
+	ASSERT_TRUE(object_length_enabled(olen));
+
+	/* An inline single-stripe file on DS 1 holding 8192 bytes. */
+	compound_init(&cd);
+	cd.cat = g_test_cat;
+	cd.prealloc = g_prealloc;
+	ops[0] = mk_sequence();
+	ops[1] = mk_putrootfh();
+	ops[2] = mk_create("shrinkfile", MDS_FTYPE_REG, 0644);
+	n = compound_process(&cd, ops, res, 3);
+	ASSERT_EQ(n, (uint32_t)3);
+	ASSERT_EQ(res[2].status, NFS4_OK);
+	file_fid = res[2].res.create.inode.fileid;
+	{
+		struct mds_cat_txn *txn = NULL;
+
+		ASSERT_EQ(mds_cat_ns_getattr(g_test_cat, file_fid, &inode), MDS_OK);
+		inode.flags &= ~MDS_IFLAG_INLINE;
+		inode.flags |= MDS_IFLAG_INLINE_STRIPE;
+		inode.size = 8192;
+		inode.stripe_unit = 65536;
+		inode.inline_ds_id = 1;
+		inode.inline_fh_len = 4;
+		memcpy(inode.inline_fh, "fake", 4);
+		VERIFY(mds_cat_txn_begin(db, MDS_CAT_TXN_WRITE, &txn) == MDS_OK);
+		VERIFY(mds_cat_inode_put(db, txn, &inode) == MDS_OK);
+		VERIFY(mds_cat_txn_commit(txn) == MDS_OK);
+	}
+	{
+		uint8_t payload[8192];
+
+		memset(payload, 'x', sizeof(payload));
+		ASSERT_EQ(mds_proxy_ensure_ds_file(proxy, 1, file_fid, 0, 0), MDS_OK);
+		ASSERT_EQ(mds_proxy_write_direct(proxy, 1, file_fid, 0, 0, 0,
+						 payload, sizeof(payload)), MDS_OK);
+	}
+	ASSERT_EQ(ds_object_len(ds_path, file_fid), (int64_t)8192);
+
+	/* Shrink: the object is cut and the catalogue follows. */
+	ASSERT_EQ(setattr_size_via_compound(&cd, proxy, olen, file_fid, 4096),
+		  NFS4_OK);
+	ASSERT_EQ(ds_object_len(ds_path, file_fid), (int64_t)4096);
+	ASSERT_EQ(mds_cat_ns_getattr(g_test_cat, file_fid, &inode), MDS_OK);
+	ASSERT_EQ(inode.size, (uint64_t)4096);
+
+	/* Grow: the catalogue first, then the object (sparse). */
+	ASSERT_EQ(setattr_size_via_compound(&cd, proxy, olen, file_fid, 8192),
+		  NFS4_OK);
+	ASSERT_EQ(ds_object_len(ds_path, file_fid), (int64_t)8192);
+	ASSERT_EQ(mds_cat_ns_getattr(g_test_cat, file_fid, &inode), MDS_OK);
+	ASSERT_EQ(inode.size, (uint64_t)8192);
+	{
+		uint8_t tail[16];
+		uint32_t got = 0;
+		bool eof = false;
+
+		memset(tail, 0xAA, sizeof(tail));
+		ASSERT_EQ(mds_proxy_read_direct(proxy, 1, file_fid, 0, 0, 6000,
+						tail, sizeof(tail), &got, &eof), MDS_OK);
+		ASSERT_EQ(got, (uint32_t)16);
+		ASSERT_EQ(tail[0], (uint8_t)0);      /* cut bytes do not return */
+		ASSERT_EQ(tail[15], (uint8_t)0);
+	}
+
+	/* The DS is not mounted on this head: a shrink is refused and
+	 * nothing changes; a grow still goes through (best effort). */
+	mds_proxy_mount_clear(proxy, 1);
+	ASSERT_EQ(setattr_size_via_compound(&cd, proxy, olen, file_fid, 2048),
+		  NFS4ERR_DELAY);
+	ASSERT_EQ(ds_object_len(ds_path, file_fid), (int64_t)8192);
+	ASSERT_EQ(mds_cat_ns_getattr(g_test_cat, file_fid, &inode), MDS_OK);
+	ASSERT_EQ(inode.size, (uint64_t)8192);
+	ASSERT_EQ(setattr_size_via_compound(&cd, proxy, olen, file_fid, 16384),
+		  NFS4_OK);
+	ASSERT_EQ(ds_object_len(ds_path, file_fid), (int64_t)8192);
+	ASSERT_EQ(mds_cat_ns_getattr(g_test_cat, file_fid, &inode), MDS_OK);
+	ASSERT_EQ(inode.size, (uint64_t)16384);
+
+	/* Mounted again: the retried shrink succeeds. */
+	ASSERT_EQ(mds_proxy_mount_set(proxy, 1, ds_path), MDS_OK);
+	ASSERT_EQ(setattr_size_via_compound(&cd, proxy, olen, file_fid, 2048),
+		  NFS4_OK);
+	ASSERT_EQ(ds_object_len(ds_path, file_fid), (int64_t)2048);
+	ASSERT_EQ(mds_cat_ns_getattr(g_test_cat, file_fid, &inode), MDS_OK);
+	ASSERT_EQ(inode.size, (uint64_t)2048);
+
+	object_length_destroy(olen);
+	mds_proxy_ctx_destroy(proxy);
+	close_test_db(db, path);
+	rm_ds_tmpdir(ds_path);
+}
+
+/* -----------------------------------------------------------------------
  * RFC 8276 extended attribute operation tests
  * ----------------------------------------------------------------------- */
 
@@ -6159,6 +6333,7 @@ int main(void)
 	RUN_TEST(test_setattr_then_getattr_sees_update);
 	RUN_TEST(test_catalogue_setattr_then_getattr_sees_update);
 	RUN_TEST(test_write_then_getattr_sees_new_size);
+	RUN_TEST(test_setattr_shrink_sizes_object_first);
 	RUN_TEST(test_create_and_lookup);
 	RUN_TEST(test_create_and_remove);
 	RUN_TEST(test_readdir);

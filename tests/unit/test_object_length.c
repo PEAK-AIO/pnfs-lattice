@@ -226,6 +226,55 @@ static bool put_map(struct mds_catalogue *cat, uint64_t fileid,
            mds_cat_txn_commit(txn) == 0;
 }
 
+/* A one-stripe map of @p fileid on @p ds_id (registered, online). */
+static bool put_map_on_ds(struct mds_catalogue *cat, uint64_t fileid,
+                          uint32_t stripe_unit, uint32_t ds_id)
+{
+    struct mds_cat_txn *txn = NULL;
+    struct mds_ds_map_entry entry;
+    struct mds_ds_info info;
+
+    memset(&info, 0, sizeof(info));
+    info.ds_id = ds_id;
+    info.state = DS_ONLINE;
+    info.port = 2049;
+    (void)snprintf(info.addr, sizeof(info.addr), "10.0.0.%u:/ds", ds_id);
+    if (mds_cat_txn_begin(cat, MDS_CAT_TXN_WRITE, &txn) != MDS_OK ||
+        mds_cat_ds_put(cat, txn, &info) != MDS_OK ||
+        mds_cat_txn_commit(txn) != 0) {
+        return false;
+    }
+    memset(&entry, 0, sizeof(entry));
+    entry.ds_id = ds_id;
+    return mds_cat_txn_begin(cat, MDS_CAT_TXN_WRITE, &txn) == MDS_OK &&
+           mds_cat_stripe_map_put(cat, txn, fileid, 1, stripe_unit, 1,
+                                  &entry) == MDS_OK &&
+           mds_cat_txn_commit(txn) == 0;
+}
+
+/* An inline single-stripe inode row (no map row): its one DS entry is
+ * on the inode, as the inline fast path creates files. */
+static bool put_inline_stripe_inode(struct mds_catalogue *cat,
+                                    const char *name, uint32_t ds_id,
+                                    uint32_t stripe_unit, uint64_t size,
+                                    struct mds_inode *out)
+{
+    struct mds_cat_txn *txn = NULL;
+
+    if (test_create_file(cat, MDS_FILEID_ROOT, name, 0644, out) != MDS_OK) {
+        return false;
+    }
+    out->flags = MDS_IFLAG_INLINE_STRIPE;
+    out->size = size;
+    out->stripe_unit = stripe_unit;
+    out->inline_ds_id = ds_id;
+    out->inline_fh_len = 4;
+    memcpy(out->inline_fh, "fake", 4);
+    return mds_cat_txn_begin(cat, MDS_CAT_TXN_WRITE, &txn) == MDS_OK &&
+           mds_cat_inode_put(cat, txn, out) == MDS_OK &&
+           mds_cat_txn_commit(txn) == 0;
+}
+
 static struct mds_inode hpc_inode(uint64_t fileid, uint64_t size)
 {
     struct mds_inode inode;
@@ -261,7 +310,16 @@ static void test_applies(void)
     ASSERT_TRUE(object_length_applies(ctx, &inode));
     inode.flags |= MDS_IFLAG_DYN_STRIPE;
     ASSERT_TRUE(!object_length_applies(ctx, &inode));
+    /* Single-object files, HPC-Shared or not, are managed: their
+     * object is cut and extended by SETATTR(size). */
     inode.flags = MDS_IFLAG_HPC_SHARED | MDS_IFLAG_INLINE_STRIPE;
+    ASSERT_TRUE(object_length_applies(ctx, &inode));
+    inode.flags = MDS_IFLAG_INLINE_STRIPE;
+    ASSERT_TRUE(object_length_applies(ctx, &inode));
+    inode.flags = MDS_IFLAG_INLINE_STRIPE | MDS_IFLAG_DYN_STRIPE;
+    ASSERT_TRUE(!object_length_applies(ctx, &inode));
+    /* Data in the catalogue: no object. */
+    inode.flags = MDS_IFLAG_HPC_SHARED | MDS_IFLAG_INLINE;
     ASSERT_TRUE(!object_length_applies(ctx, &inode));
     inode.flags = 0;
     ASSERT_TRUE(!object_length_applies(ctx, &inode));
@@ -373,9 +431,11 @@ static void test_grow_and_set(void)
     ASSERT_EQ(object_len(ds1, fileid, 0), (int64_t)(3 * MIB + 1));
     ASSERT_EQ(object_len(ds2, fileid, 1), 0);
 
-    /* A missing object is reported and counted; the other stripe is
-     * still handled.  To 6 MiB: stripe 1 holds the last byte (unit 5)
-     * and stripe 0's object, now gone, would need 5 MiB. */
+    /* A missing object cannot be grown (reported and counted); the
+     * other stripe is still handled.  To 6 MiB: stripe 1 holds the
+     * last byte (unit 5) and stripe 0's object, now gone, would need
+     * 5 MiB.  SETATTR skips the absent object (it holds nothing) and
+     * sizes the other. */
     {
         char path[512];
 
@@ -387,21 +447,57 @@ static void test_grow_and_set(void)
     ASSERT_EQ(object_length_size_grew(ctx, &inode, 3 * MIB + 1, 6 * MIB),
               MDS_ERR_NOTFOUND);
     ASSERT_EQ(object_len(ds2, fileid, 1), 0);
-    ASSERT_EQ(object_length_set(ctx, &inode, 6 * MIB), MDS_ERR_NOTFOUND);
+    ASSERT_EQ(object_length_set(ctx, &inode, 6 * MIB), MDS_OK);
     ASSERT_EQ(object_len(ds2, fileid, 1), (int64_t)(6 * MIB));
+    ASSERT_EQ(object_len(ds1, fileid, 0), -1);
 
-    /* A mirrored or single-stripe map is skipped, counted, no error. */
+    /* A mirrored map is skipped, counted, no error. */
     ASSERT_TRUE(put_map(cat, 4343, (uint32_t)MIB, 2, 2));
     inode = hpc_inode(4343, 10 * MIB);
     ASSERT_EQ(object_length_size_grew(ctx, &inode, 0, 10 * MIB), MDS_OK);
     ASSERT_EQ(object_length_set(ctx, &inode, 10 * MIB), MDS_OK);
+    /* A single-stripe map: growth has nothing to do (the one object
+     * holds the last byte), SETATTR sizes the object -- absent at
+     * first, then present. */
     ASSERT_TRUE(put_map(cat, 4444, (uint32_t)MIB, 1, 1));
     inode = hpc_inode(4444, 10 * MIB);
     ASSERT_EQ(object_length_size_grew(ctx, &inode, 0, 10 * MIB), MDS_OK);
-    /* No map at all: the catalogue error comes back, nothing touched. */
+    ASSERT_EQ(object_len(ds1, 4444, 0), -1);
+    ASSERT_EQ(object_length_set(ctx, &inode, 10 * MIB), MDS_OK);
+    ASSERT_EQ(object_len(ds1, 4444, 0), -1);
+    ASSERT_TRUE(put_object(ds1, 4444, 0, 0, (size_t)(3 * MIB)));
+    ASSERT_EQ(object_length_set(ctx, &inode, MIB), MDS_OK);
+    ASSERT_EQ(object_len(ds1, 4444, 0), (int64_t)MIB);
+    /* No map at all: growth reports the catalogue error, SETATTR has
+     * no object to size; nothing touched. */
     inode = hpc_inode(4545, 10 * MIB);
     ASSERT_EQ(object_length_size_grew(ctx, &inode, 0, 10 * MIB),
               MDS_ERR_NOTFOUND);
+    ASSERT_EQ(object_length_set(ctx, &inode, MIB), MDS_OK);
+    /* An object on a DS this head has not mounted cannot be sized:
+     * the failure is reported (the caller fails the shrink). */
+    ASSERT_TRUE(put_map_on_ds(cat, 4646, (uint32_t)MIB, 3));
+    inode = hpc_inode(4646, 10 * MIB);
+    ASSERT_EQ(object_length_set(ctx, &inode, MIB), MDS_ERR_NOTFOUND);
+    ASSERT_EQ(object_length_size_grew(ctx, &inode, 0, 10 * MIB), MDS_OK);
+
+    /* An inline single-stripe file of an ordinary directory: its map
+     * is synthesised from the inode; SETATTR cuts and extends its one
+     * object, growth leaves it to the writer. */
+    {
+        struct mds_inode inl;
+
+        ASSERT_TRUE(put_inline_stripe_inode(cat, "inl", 1, (uint32_t)MIB,
+                                            4 * MIB, &inl));
+        ASSERT_TRUE(put_object(ds1, inl.fileid, 0, 0, (size_t)(4 * MIB)));
+        ASSERT_EQ(object_length_set(ctx, &inl, 2 * MIB), MDS_OK);
+        ASSERT_EQ(object_len(ds1, inl.fileid, 0), (int64_t)(2 * MIB));
+        ASSERT_EQ(object_length_set(ctx, &inl, 5 * MIB), MDS_OK);
+        ASSERT_EQ(object_len(ds1, inl.fileid, 0), (int64_t)(5 * MIB));
+        ASSERT_EQ(object_byte(ds1, inl.fileid, 0, 3 * MIB), 0U);
+        ASSERT_EQ(object_length_size_grew(ctx, &inl, 0, 9 * MIB), MDS_OK);
+        ASSERT_EQ(object_len(ds1, inl.fileid, 0), (int64_t)(5 * MIB));
+    }
 
     ASSERT_TRUE(object_length_metrics_render(ctx, metrics,
                                              sizeof(metrics)) > 0);
@@ -417,13 +513,16 @@ static void test_grow_and_set(void)
                        "pnfs_mds_object_length_total{outcome=\"grow_failed\"} 1\n")
                 != NULL);
     ASSERT_TRUE(strstr(metrics,
-                       "pnfs_mds_object_length_total{outcome=\"set\"} 7\n")
+                       "pnfs_mds_object_length_total{outcome=\"set\"} 10\n")
+                != NULL);
+    ASSERT_TRUE(strstr(metrics,
+                       "pnfs_mds_object_length_total{outcome=\"set_absent\"} 2\n")
                 != NULL);
     ASSERT_TRUE(strstr(metrics,
                        "pnfs_mds_object_length_total{outcome=\"set_failed\"} 1\n")
                 != NULL);
     ASSERT_TRUE(strstr(metrics,
-                       "pnfs_mds_object_length_total{outcome=\"file_skipped\"} 3\n")
+                       "pnfs_mds_object_length_total{outcome=\"file_skipped\"} 2\n")
                 != NULL);
     ASSERT_EQ(object_length_metrics_render(ctx, metrics, 8), -1);
     ASSERT_EQ(object_length_metrics_render(NULL, metrics, sizeof(metrics)), 0);

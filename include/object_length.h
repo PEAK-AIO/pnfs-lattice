@@ -31,14 +31,31 @@
  *   - on SETATTR(size) every object is set to exactly its needed length
  *     with truncate(2), in both directions, so bytes past the new end
  *     are discarded and a later extension reads zeros, not stale data.
- * Only regular HPC-Shared inodes with stripe_count > 1 and
- * mirror_count == 1 are touched, and only on a head whose hpc_xdr_form
- * is auto or striped: the legacy form makes a client treat the stripes
- * as mirrors, every object then holds every byte, and no unit is
- * "another stripe's".  Dynamically striped files have their own engine;
- * single-stripe and mirrored files are untouched.  Best effort: a DS
- * that cannot be reached is logged and counted, the catalogue size is
- * the authority either way, and a client operation never fails for it.
+ * Two kinds of regular inode are managed: HPC-Shared files with
+ * mirror_count == 1 (any width; a mirrored map is skipped), and the
+ * inline single-stripe files (MDS_IFLAG_INLINE_STRIPE) of any
+ * directory, whose one object holds every byte -- the growth rule has
+ * nothing to do for them (the writer sizes the object that holds the
+ * last byte), the SETATTR rule cuts and extends that object like any
+ * other.  HPC-Shared files are managed only on a head whose
+ * hpc_xdr_form is auto or striped: the legacy form makes a client treat
+ * the stripes as mirrors, every object then holds every byte, and no
+ * unit is "another stripe's".  Dynamically striped files have their own
+ * engine; mirrored files and other multi-stripe files are untouched.
+ *
+ * Growth is best effort: a DS that cannot be reached is logged and
+ * counted, the catalogue size is the authority either way, and the
+ * client's WRITE or LAYOUTCOMMIT never fails for it.  A SETATTR shrink
+ * is different: op_setattr sizes the objects BEFORE it writes the
+ * smaller size to the catalogue and fails the SETATTR with
+ * NFS4ERR_DELAY when an object could not be sized (DS not mounted on
+ * this head, or the truncate failed), leaving the catalogue size
+ * unchanged -- objects shorter than the catalogue size read as zeros,
+ * objects longer than it would hand the cut bytes back after a later
+ * extension.  A shrink the catalogue accepted therefore never leaves a
+ * longer object behind; the client retries the SETATTR until the DS is
+ * back.  An object that is not there (never written, or gone) holds
+ * nothing and is skipped.
  *
  * Thread safety: the context is immutable after creation apart from its
  * atomic counters; every function may be called from any worker.
@@ -104,10 +121,10 @@ bool object_length_enabled(const struct object_length_ctx *ctx);
 
 /**
  * True when @p inode is a file this context manages: the feature is
- * active and the inode is a regular HPC-Shared file that is neither
- * dynamically striped nor an inline single-stripe file.  Decided from
- * the inode alone; the stripe map (width, mirrors) is checked by the
- * operations themselves.
+ * active and the inode is a regular file, not dynamically striped and
+ * not catalogue-inline, that is HPC-Shared or an inline single-stripe
+ * file.  Decided from the inode alone; the stripe map (mirrors) is
+ * checked by the operations themselves.
  */
 bool object_length_applies(const struct object_length_ctx *ctx,
                            const struct mds_inode *inode);
@@ -116,18 +133,25 @@ bool object_length_applies(const struct object_length_ctx *ctx,
  * The catalogue size of @p inode grew from @p old_size to @p new_size:
  * give every object whose needed length grew, that is shorter than it
  * and that does not hold the last byte its one zero byte.  No-op for a
- * file object_length_applies() rejects or whose map is single-stripe or
- * mirrored.  Best effort per object; returns the first error after
- * trying every object.
+ * file object_length_applies() rejects, for an inline single-stripe
+ * file (its one object holds the last byte) or for a mirrored map.
+ * Best effort per object; returns the first error after trying every
+ * object.
  */
 enum mds_status object_length_size_grew(struct object_length_ctx *ctx,
                                         const struct mds_inode *inode,
                                         uint64_t old_size, uint64_t new_size);
 
 /**
- * SETATTR(size) on @p inode, after the catalogue holds @p new_size: set
- * every object to exactly the length @p new_size needs on it.  Same
- * conditions and error semantics as object_length_size_grew().
+ * SETATTR(size) on @p inode: set every object to exactly the length
+ * @p new_size needs on it (before the catalogue write for a shrink,
+ * after it for a grow; see the file comment).  @p inode is the inode
+ * as read before the SETATTR; only its fileid and flags matter.
+ * Every object is tried; the first error is returned: MDS_ERR_NOTFOUND
+ * when an object's DS is not mounted on this head, MDS_ERR_IO when a
+ * truncate failed, a catalogue error from the map lookup.  No-op (OK)
+ * for a file object_length_applies() rejects, a mirrored map, or a
+ * file without objects; an object that is not there is skipped.
  */
 enum mds_status object_length_set(struct object_length_ctx *ctx,
                                   const struct mds_inode *inode,

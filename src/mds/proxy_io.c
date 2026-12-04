@@ -792,14 +792,15 @@ static void compute_stripe_addr(uint64_t offset,
  * path in op_layoutget.
  *
  * Caller frees *entries with free() in all cases, same as the raw
- * catalogue call.
+ * catalogue call.  Exported for object_length.c, which sizes the one
+ * object of such a file on SETATTR(size).
  */
-static enum mds_status proxy_stripe_map_get(struct mds_catalogue *cat,
-                                            uint64_t fileid,
-                                            uint32_t *stripe_count,
-                                            uint64_t *stripe_unit,
-                                            uint32_t *mirror_count,
-                                            struct mds_ds_map_entry **entries)
+enum mds_status mds_proxy_stripe_map_get(struct mds_catalogue *cat,
+                                         uint64_t fileid,
+                                         uint32_t *stripe_count,
+                                         uint64_t *stripe_unit,
+                                         uint32_t *mirror_count,
+                                         struct mds_ds_map_entry **entries)
 {
     enum mds_status st;
     struct mds_inode inode;
@@ -879,7 +880,7 @@ enum mds_status mds_proxy_read(const struct mds_proxy_ctx *ctx,
     }
 
     /* Look up stripe map via catalogue vtable. */
-    st = proxy_stripe_map_get(cat, fileid,
+    st = mds_proxy_stripe_map_get(cat, fileid,
                                 &stripe_count, &stripe_unit,
                                 &mirror_count, &entries);
     if (st != MDS_OK) {
@@ -1030,7 +1031,7 @@ enum mds_status mds_proxy_write(const struct mds_proxy_ctx *ctx,
     *bytes_written = 0;
 
     /* Look up stripe map via catalogue vtable. */
-    st = proxy_stripe_map_get(cat, fileid,
+    st = mds_proxy_stripe_map_get(cat, fileid,
                                 &stripe_count, &stripe_unit,
                                 &mirror_count, &entries);
     if (st != MDS_OK) {
@@ -1798,7 +1799,7 @@ static int open_ds_file_ex(const struct mds_proxy_ctx *ctx,
         stripe_unit = pre_su;
         mirror_count = pre_mc;
     } else {
-        enum mds_status st = proxy_stripe_map_get(
+        enum mds_status st = mds_proxy_stripe_map_get(
             cat, fileid, &stripe_count, &stripe_unit,
             &mirror_count, &fetched);
         if (st != MDS_OK) { return -1; }
@@ -1874,7 +1875,7 @@ enum mds_status mds_proxy_allocate(const struct mds_proxy_ctx *ctx,
         return MDS_ERR_INVAL;
 }
 
-    st = proxy_stripe_map_get(cat, fileid,
+    st = mds_proxy_stripe_map_get(cat, fileid,
                                  &stripe_count, &stripe_unit,
                                  &mirror_count, &entries);
     if (st != MDS_OK) {
@@ -1948,7 +1949,7 @@ enum mds_status mds_proxy_deallocate(const struct mds_proxy_ctx *ctx,
         return MDS_ERR_INVAL;
 }
 
-    st = proxy_stripe_map_get(cat, fileid,
+    st = mds_proxy_stripe_map_get(cat, fileid,
                                  &stripe_count, &stripe_unit,
                                  &mirror_count, &entries);
     if (st != MDS_OK) {
@@ -2268,7 +2269,7 @@ enum mds_status mds_proxy_seek(const struct mds_proxy_ctx *ctx,
         return MDS_OK;
     }
 
-    st = proxy_stripe_map_get(cat, fileid,
+    st = mds_proxy_stripe_map_get(cat, fileid,
                               &stripe_count, &stripe_unit,
                               &mirror_count, &entries);
     if (st != MDS_OK) {
@@ -2513,7 +2514,7 @@ enum mds_status mds_proxy_flush_file(const struct mds_proxy_ctx *ctx,
         return MDS_ERR_INVAL;
     }
 
-    st = proxy_stripe_map_get(cat, fileid,
+    st = mds_proxy_stripe_map_get(cat, fileid,
                               &stripe_count, &stripe_unit,
                               &mirror_count, &entries);
     if (st != MDS_OK) {

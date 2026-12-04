@@ -151,6 +151,21 @@ bool mds_proxy_is_mounted(const struct mds_proxy_ctx *ctx, uint32_t ds_id);
 
 struct mds_catalogue;
 
+/**
+ * The stripe map the proxy I/O paths address a file by: the catalogue
+ * row when the file has one, else the one-entry map synthesised from
+ * an inline single-stripe inode (MDS_IFLAG_INLINE_STRIPE, whose DS
+ * entry lives on the inode row).  Same contract as
+ * mds_cat_stripe_map_get(): the caller frees @p entries with free();
+ * MDS_ERR_NOTFOUND when the file has neither.
+ */
+enum mds_status mds_proxy_stripe_map_get(struct mds_catalogue *cat,
+                                         uint64_t fileid,
+                                         uint32_t *stripe_count,
+                                         uint64_t *stripe_unit,
+                                         uint32_t *mirror_count,
+                                         struct mds_ds_map_entry **entries);
+
 /* -----------------------------------------------------------------------
  * Proxy READ / WRITE
  * ----------------------------------------------------------------------- */

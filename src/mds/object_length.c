@@ -24,8 +24,9 @@ struct object_length_ctx {
     _Atomic uint64_t             already;      /* object long enough */
     _Atomic uint64_t             grow_failed;
     _Atomic uint64_t             set_ok;       /* SETATTR(size) truncate */
+    _Atomic uint64_t             set_absent;   /* object not there: nothing */
     _Atomic uint64_t             set_failed;
-    _Atomic uint64_t             files_skipped; /* map not N > 1, M == 1 */
+    _Atomic uint64_t             files_skipped; /* mirrored or unit 0 */
 };
 
 static void counter_add(_Atomic uint64_t *counter, uint64_t amount)
@@ -138,21 +139,28 @@ bool object_length_applies(const struct object_length_ctx *ctx,
         inode->type != MDS_FTYPE_REG) {
         return false;
     }
-    if ((inode->flags & MDS_IFLAG_HPC_SHARED) == 0U) {
+    /* Dynamically striped files have their own engine; a file whose
+     * data is in the catalogue has no object. */
+    if ((inode->flags & (MDS_IFLAG_DYN_STRIPE | MDS_IFLAG_INLINE)) != 0U) {
         return false;
     }
-    /* Dynamically striped files have their own engine; an inline
-     * single-stripe file has one object the writer sizes. */
+    /* HPC-Shared files (any width, the map decides), and the inline
+     * single-stripe files of any directory: one object that holds
+     * every byte, which SETATTR(size) must cut and extend like the
+     * rest -- bytes past a shrink would otherwise come back after a
+     * later extension. */
     return (inode->flags &
-            (MDS_IFLAG_DYN_STRIPE | MDS_IFLAG_INLINE_STRIPE)) == 0U;
+            (MDS_IFLAG_HPC_SHARED | MDS_IFLAG_INLINE_STRIPE)) != 0U;
 }
 
 /* -----------------------------------------------------------------------
  * The stripe map
  * ----------------------------------------------------------------------- */
 
-/* The map of a managed file: one object per stripe, no mirrors.
- * MDS_ERR_NOSUPPORT (counted) when the map is not of that shape. */
+/* The map of a managed file: one object per stripe, no mirrors (the
+ * one-entry map of an inline single-stripe inode included).
+ * MDS_ERR_NOSUPPORT (counted) when the map is not of that shape;
+ * MDS_ERR_NOTFOUND when the file has no objects at all. */
 static enum mds_status map_get(struct object_length_ctx *ctx,
                                uint64_t fileid, uint32_t *stripe_count,
                                uint64_t *stripe_unit,
@@ -163,12 +171,12 @@ static enum mds_status map_get(struct object_length_ctx *ctx,
 
     *entries = NULL;
     *stripe_unit = 0;
-    st = mds_cat_stripe_map_get(ctx->cat, fileid, stripe_count, stripe_unit,
-                                &mirrors, entries);
+    st = mds_proxy_stripe_map_get(ctx->cat, fileid, stripe_count,
+                                  stripe_unit, &mirrors, entries);
     if (st != MDS_OK) {
         return st;
     }
-    if (*stripe_count < 2U || mirrors != 1U || *stripe_unit == 0U) {
+    if (*stripe_count < 1U || mirrors != 1U || *stripe_unit == 0U) {
         free(*entries);
         *entries = NULL;
         counter_add(&ctx->files_skipped, 1);
@@ -230,6 +238,11 @@ enum mds_status object_length_size_grew(struct object_length_ctx *ctx,
     if (!object_length_applies(ctx, inode) || new_size <= old_size) {
         return MDS_OK;
     }
+    /* One object that holds the file's last byte: its writer sized
+     * it; no map lookup on the WRITE path for such files. */
+    if ((inode->flags & MDS_IFLAG_INLINE_STRIPE) != 0U) {
+        return MDS_OK;
+    }
     st = map_get(ctx, inode->fileid, &stripe_count, &stripe_unit, &entries);
     if (st != MDS_OK) {
         return (st == MDS_ERR_NOSUPPORT) ? MDS_OK : st;
@@ -270,18 +283,32 @@ enum mds_status object_length_set(struct object_length_ctx *ctx,
         return MDS_OK;
     }
     st = map_get(ctx, inode->fileid, &stripe_count, &stripe_unit, &entries);
+    if (st == MDS_ERR_NOSUPPORT || st == MDS_ERR_NOTFOUND) {
+        return MDS_OK;      /* not managed, or no objects to size */
+    }
     if (st != MDS_OK) {
-        return (st == MDS_ERR_NOSUPPORT) ? MDS_OK : st;
+        return st;
     }
     for (s = 0; s < stripe_count; s++) {
         uint64_t need = object_length_needed(new_size, stripe_unit,
                                              stripe_count, s);
 
-        st = mds_proxy_truncate_ds_file_to(ctx->proxy, entries[s].ds_id,
-                                           inode->fileid, s, 0U, need);
-        if (st == MDS_OK) {
-            counter_add(&ctx->set_ok, 1);
-            continue;
+        /* A DS this head has no mount for cannot be sized: that is a
+         * failure the caller must not hide, unlike an object that is
+         * not there (never written, or gone), which holds nothing. */
+        if (mds_proxy_is_mounted(ctx->proxy, entries[s].ds_id)) {
+            st = mds_proxy_truncate_ds_file_to(ctx->proxy, entries[s].ds_id,
+                                               inode->fileid, s, 0U, need);
+            if (st == MDS_OK) {
+                counter_add(&ctx->set_ok, 1);
+                continue;
+            }
+            if (st == MDS_ERR_NOTFOUND) {
+                counter_add(&ctx->set_absent, 1);
+                continue;
+            }
+        } else {
+            st = MDS_ERR_NOTFOUND;
         }
         counter_add(&ctx->set_failed, 1);
         MDS_LOG_WARN(LOG_COMP_MDS,
@@ -323,11 +350,12 @@ int object_length_metrics_render(const struct object_length_ctx *ctx,
         "pnfs_mds_object_length_total{outcome=\"already\"} %lu\n"
         "pnfs_mds_object_length_total{outcome=\"grow_failed\"} %lu\n"
         "pnfs_mds_object_length_total{outcome=\"set\"} %lu\n"
+        "pnfs_mds_object_length_total{outcome=\"set_absent\"} %lu\n"
         "pnfs_mds_object_length_total{outcome=\"set_failed\"} %lu\n"
         "pnfs_mds_object_length_total{outcome=\"file_skipped\"} %lu\n",
         ctx->enabled ? 1U : 0U,
-        C(grown), C(already), C(grow_failed), C(set_ok), C(set_failed),
-        C(files_skipped));
+        C(grown), C(already), C(grow_failed), C(set_ok), C(set_absent),
+        C(set_failed), C(files_skipped));
 #undef C
     if (n < 0 || (size_t)n >= cap) {
         return -1;

@@ -2572,11 +2572,18 @@ static enum mds_status trunc_plan_apply(const struct dyn_stripe_ctx *ctx,
         const struct dyn_region_slot *slot = &plan->objects.slots[i];
         enum mds_status st;
 
-        st = mds_proxy_truncate_ds_file_to(ctx->deps.proxy, slot->ds_id,
-                                           fileid, slot->coord, 0U,
-                                           plan->lens[i]);
-        if (st == MDS_OK || st == MDS_ERR_NOTFOUND) {
-            continue;
+        /* A DS this head has no mount for cannot be sized; that is a
+         * failure, unlike an object that is not there (NOTFOUND from
+         * the truncate), which holds nothing. */
+        if (!mds_proxy_is_mounted(ctx->deps.proxy, slot->ds_id)) {
+            st = MDS_ERR_NOTFOUND;
+        } else {
+            st = mds_proxy_truncate_ds_file_to(ctx->deps.proxy, slot->ds_id,
+                                               fileid, slot->coord, 0U,
+                                               plan->lens[i]);
+            if (st == MDS_OK || st == MDS_ERR_NOTFOUND) {
+                continue;
+            }
         }
         MDS_LOG_WARN(LOG_COMP_MDS,
                      "dyn_stripe: truncate of %llu_%u_0 on ds %u to %llu "
