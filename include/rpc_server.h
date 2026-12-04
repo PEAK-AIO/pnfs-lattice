@@ -45,6 +45,7 @@ struct deleg_table;
 struct dir_deleg_table;
 struct layout_recall;
 struct dyn_stripe_ctx;
+struct object_length_ctx;
 
 /* -----------------------------------------------------------------------
  * Configuration
@@ -173,6 +174,8 @@ struct rpc_server_config {
     /* Dynamic striping engine (dyn_stripe.h); NULL = no engine, marked
      * inodes fail closed. */
     struct dyn_stripe_ctx *dyn;
+    /* Object lengths of HPC-Shared files (object_length.h); NULL = off. */
+    struct object_length_ctx *olen;
     struct deleg_table *dt;
     struct dir_deleg_table *ddt; /**< Dir delegation table (NULL when feature off). */
     /*

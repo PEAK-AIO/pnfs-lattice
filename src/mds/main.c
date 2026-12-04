@@ -66,6 +66,7 @@
 #include "mountd_compat.h"
 #include "hpc_shared.h"
 #include "dyn_stripe.h"
+#include "object_length.h"
 #include "dyn_scrub.h"
 #include "mds_cluster.h"
 #include "catalog_image.h"
@@ -275,6 +276,7 @@ static void ds_fail_recall_cb(uint32_t ds_id, void *ctx)
 struct lcommit_flush_ctx {
 	struct mds_catalogue *cat;
 	struct inode_cache   *icache;  /* may be NULL */
+	struct object_length_ctx *olen; /* may be NULL */
 };
 
 /* File-scope storage so the address survives across main()'s scope
@@ -307,6 +309,14 @@ static int lcommit_flush_cb(uint64_t fileid, uint64_t size,
 
 	/* Merge max-size, latest-mtime into the inode. */
 	if (size > inode.size) {
+		/* Object lengths of an HPC-Shared file follow the new size
+		 * before it becomes visible (object_length.h).  Best effort;
+		 * a DS that cannot be reached is logged there. */
+		if (ctx->olen != NULL &&
+		    object_length_applies(ctx->olen, &inode)) {
+			(void)object_length_size_grew(ctx->olen, &inode,
+						      inode.size, size);
+		}
 		inode.size = size;
 		mask |= MDS_ATTR_SIZE;
 	}
@@ -395,8 +405,9 @@ static int pt_flush_cb(uint64_t fileid, uint64_t change_delta,
 /* mds_metrics extra-section adapter for the dynamic striping engine and
  * its scrub (mds_metrics_set_extra_renderer). */
 struct dyn_metrics_sources {
-	struct dyn_stripe_ctx *dyn;
-	struct dyn_scrub      *scrub;
+	struct dyn_stripe_ctx    *dyn;
+	struct dyn_scrub         *scrub;
+	struct object_length_ctx *olen;
 };
 
 static int dyn_metrics_render_cb(void *ctx, char *buf, size_t cap)
@@ -410,6 +421,14 @@ static int dyn_metrics_render_cb(void *ctx, char *buf, size_t cap)
 		return n;
 	}
 	m = dyn_scrub_metrics_render(src->scrub, buf + n, cap - (size_t)n);
+	if (m < 0) {
+		return -1;
+	}
+	n += m;
+	if ((size_t)n >= cap) {
+		return n;
+	}
+	m = object_length_metrics_render(src->olen, buf + n, cap - (size_t)n);
 	if (m < 0) {
 		return -1;
 	}
@@ -529,6 +548,7 @@ int main(int argc, char *argv[])
 	struct mds_shard_map *shard_map = NULL;
 	struct layout_commit_aggregator *lcommit_agg = NULL;
 	struct dyn_stripe_ctx *dyn = NULL;
+	struct object_length_ctx *olen = NULL;
 	struct dyn_scrub *dyn_scrub = NULL;
 	/* Catalog image fed by the backend's changefeed (image mode);
 	 * NULL when image mode is off or the backend has no feed. */
@@ -1493,6 +1513,32 @@ int main(int argc, char *argv[])
 		}
 	}
 
+	/* 5a4. Object lengths of HPC-Shared files (object_length.h).
+	 *      Always created; active only with object_length_sync = true
+	 *      and proxy I/O (it reaches the objects through the DS
+	 *      mounts).  A failure here is a start-up failure when the
+	 *      operator asked for the feature. */
+	{
+		enum mds_status olen_st;
+
+		olen_st = object_length_create(&cfg, cat, proxy, &olen);
+		if (olen_st != MDS_OK) {
+			olen = NULL;
+			MDS_LOG_ERROR(LOG_COMP_MDS,
+				"object_length_create failed: %s",
+				mds_status_str(olen_st));
+			if (cfg.object_length_sync) {
+				exit_code = EXIT_FAILURE;
+				goto cleanup;
+			}
+		} else if (cfg.object_length_sync) {
+			MDS_LOG_INFO(LOG_COMP_MDS,
+				"object length sync of HPC-Shared files %s",
+				object_length_enabled(olen) ? "active"
+							    : "inactive");
+		}
+	}
+
 	/* 5b. Init DS async-prepare queue for generic DSes (Phase 6A).
 	 *     Only when DSes exist and proxy I/O is available. */
 	if (cfg.ds_count > 0 && proxy != NULL) {
@@ -1985,9 +2031,10 @@ int main(int argc, char *argv[])
 	 * exports pnfs_mds_rpc_worker_* / pnfs_mds_rpc_queue_*
 	 * gauges and the queue-wait histogram. */
 	mds_metrics_set_rpc_threadpool(rpc_tp);
-	if (dyn != NULL) {
+	if (dyn != NULL || olen != NULL) {
 		s_dyn_metrics.dyn = dyn;
 		s_dyn_metrics.scrub = dyn_scrub;
+		s_dyn_metrics.olen = olen;
 		mds_metrics_set_extra_renderer(dyn_metrics_render_cb,
 					       &s_dyn_metrics);
 	}
@@ -2002,6 +2049,7 @@ int main(int argc, char *argv[])
 		rpc_cfg.ds_prepare = ds_prep;
 		rpc_cfg.ds_cache   = ds_cache;
 		rpc_cfg.dyn        = dyn;
+		rpc_cfg.olen       = olen;
 		rpc_cfg.cot        = cot;
 		rpc_cfg.transport  = NULL; /* rename 2PC on-demand per compound */
 
@@ -2186,6 +2234,7 @@ int main(int argc, char *argv[])
 							  &lcommit_agg) == 0) {
 				s_lcommit_flush_ctx.cat = cat;
 				s_lcommit_flush_ctx.icache = rpc_cfg.icache;
+				s_lcommit_flush_ctx.olen = olen;
 				layout_commit_aggregator_set_flush_fn(
 					lcommit_agg, lcommit_flush_cb,
 					&s_lcommit_flush_ctx);
@@ -2653,6 +2702,8 @@ cleanup:
 	dyn_scrub = NULL;
 	dyn_stripe_destroy(dyn);
 	dyn = NULL;
+	object_length_destroy(olen);
+	olen = NULL;
 	ds_prepare_destroy(ds_prep);
 	ds_prealloc_destroy(ds_pa);
 	if (ds_hm != NULL) {

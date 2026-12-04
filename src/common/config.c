@@ -653,6 +653,7 @@ enum mds_status mds_config_load(const char *path, struct mds_config *cfg)
     cfg->hpc_max_stripe_count = 128;
     cfg->hpc_serve_layouts = false;
     cfg->serve_layouts = true;
+    cfg->object_length_sync = false;
 
     /* New-file LAYOUTGET fast path (Wave 3, T3.1).  Default off so a
      * fresh upgrade reproduces today's conflict-recall behaviour. */
@@ -1303,6 +1304,8 @@ enum mds_status mds_config_load(const char *path, struct mds_config *cfg)
         } else if (strcmp(key, "hpc_serve_layouts") == 0) {
             cfg->hpc_serve_layouts = (strcmp(val, "true") == 0 ||
                                       strcmp(val, "1") == 0);
+        } else if (strcmp(key, "object_length_sync") == 0) {
+            cfg->object_length_sync = parse_bool(val);
         } else if (strcmp(key, "serve_layouts") == 0) {
             cfg->serve_layouts = (strcmp(val, "true") == 0 ||
                                  strcmp(val, "1") == 0);
@@ -1904,6 +1907,18 @@ enum mds_status mds_config_load(const char *path, struct mds_config *cfg)
     /* Validate the dynamic striping block as a whole (the keys are
      * accepted one by one above; their combination is checked here). */
     if (!config_validate_dyn_stripe(cfg)) {
+        return MDS_ERR_INVAL;
+    }
+
+    /* Object length sync writes one byte into the unit after an
+     * object's last unit, which is another stripe's object only under
+     * the striped form; a client given the legacy form treats the
+     * stripes as mirrors and keeps every byte in every object. */
+    if (cfg->object_length_sync &&
+        cfg->hpc_xdr_form == MDS_HPC_XDR_FORM_LEGACY) {
+        (void)fprintf(stderr, "ERROR: object_length_sync = true requires "
+                      "hpc_xdr_form = auto or striped (the legacy form "
+                      "makes clients treat the stripes as mirrors)\n");
         return MDS_ERR_INVAL;
     }
 

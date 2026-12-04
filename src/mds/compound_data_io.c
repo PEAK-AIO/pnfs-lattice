@@ -36,6 +36,7 @@
 #include "mds_metrics.h"
 #include "hpc_shared.h"
 #include "dyn_stripe.h"       /* dynamic striping: CREATE geometry, proxy I/O */
+#include "object_length.h"    /* HPC-Shared object lengths on size growth */
 #include "layout_commit_aggregator.h"  /* Phase F of docs/hpc-nto1-plan.md */
 
 
@@ -2480,6 +2481,10 @@ proxy_write:
 			st = cat_getattr(cd, cd->current_fh.fileid, &inode);
 			if (st == MDS_OK && written > 0) {
 				struct timespec now;
+				/* The size the catalogue holds now, after the
+				 * WRITEs that completed in parallel with this one
+				 * (pre_write_size predates them). */
+				uint64_t cur_size = inode.size;
 				/* POSIX: a content write by an unprivileged
 				 * caller clears SUID (and SGID when group-
 				 * exec is set).  Fold the mode update into
@@ -2508,6 +2513,18 @@ proxy_write:
 					(void)dyn_stripe_size_grew(cd->dyn, &inode,
 								   pre_write_size,
 								   new_end);
+				} else if (new_end > cur_size &&
+					   cd->olen != NULL &&
+					   object_length_applies(cd->olen, &inode)) {
+					/* Same for the stripe objects of an
+					 * HPC-Shared file (object_length.h), for
+					 * the growth this WRITE adds to the size
+					 * the catalogue holds now: a stream of
+					 * parallel WRITEs then checks each unit
+					 * once, not once per WRITE in flight. */
+					(void)object_length_size_grew(cd->olen, &inode,
+								      cur_size,
+								      new_end);
 				}
 				{
 					/* setattr always bumps ctime+change;

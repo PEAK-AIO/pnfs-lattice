@@ -482,6 +482,17 @@ enum mds_status mds_proxy_truncate_ds_file_to(const struct mds_proxy_ctx *ctx,
                                               uint32_t mirror,
                                               uint64_t length);
 
+/** Length of a DS data file as the data server reports it now (one
+ *  GETATTR: statx with AT_STATX_FORCE_SYNC through the mount, not the
+ *  mount's attribute cache).  MDS_ERR_NOTFOUND when the DS is not
+ *  mounted here or the object does not exist, MDS_ERR_IO otherwise. */
+enum mds_status mds_proxy_ds_file_length(const struct mds_proxy_ctx *ctx,
+                                         uint32_t ds_id,
+                                         uint64_t fileid,
+                                         uint32_t stripe,
+                                         uint32_t mirror,
+                                         uint64_t *length);
+
 /** Copy the registered mount path of @p ds_id into @p buf (NUL
  *  terminated).  MDS_ERR_NOTFOUND when the DS is not mounted here,
  *  MDS_ERR_INVAL when @p buf is too small. */

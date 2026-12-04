@@ -47,6 +47,7 @@ struct mds_shard_map;
 struct mds_shard;
 struct dir_deleg_table;
 struct dyn_stripe_ctx;
+struct object_length_ctx;
 
 /* -----------------------------------------------------------------------
  * NFSv4.1/v4.2 status codes (RFC 8881 §15, RFC 7862, RFC 8276)
@@ -1820,6 +1821,9 @@ struct compound_data {
 	 * region grants, proxy I/O routing and final-unlink release go
 	 * through it.  NULL = no engine; marked inodes then fail closed. */
 	struct dyn_stripe_ctx    *dyn;
+	/* Object lengths of HPC-Shared files (object_length.h): the size
+	 * growth and SETATTR(size) hooks go through it.  NULL = off. */
+	struct object_length_ctx *olen;
 	struct deleg_table       *dt;         /* NULL = no delegations */
 	struct dir_deleg_table   *ddt;        /* NULL = no dir delegations */
 	/*

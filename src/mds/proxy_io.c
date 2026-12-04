@@ -2875,6 +2875,48 @@ enum mds_status mds_proxy_truncate_ds_file_to(const struct mds_proxy_ctx *ctx,
     return MDS_OK;
 }
 
+enum mds_status mds_proxy_ds_file_length(const struct mds_proxy_ctx *ctx,
+                                         uint32_t ds_id,
+                                         uint64_t fileid,
+                                         uint32_t stripe,
+                                         uint32_t mirror,
+                                         uint64_t *length)
+{
+    const char *mount;
+    char file_path[MDS_MAX_PATH];
+    struct statx stx;
+
+    if (ctx == NULL || length == NULL) {
+        return MDS_ERR_INVAL;
+    }
+    *length = 0;
+
+    MDS_PHASE_SCOPE(MDS_PHASE_DS_IO);
+
+    mount = find_mount(ctx, ds_id);
+    if (mount == NULL) {
+        return MDS_ERR_NOTFOUND;
+    }
+    if (build_ds_path(file_path, sizeof(file_path), mount,
+                      fileid, stripe, mirror) != 0) {
+        return MDS_ERR_IO;
+    }
+    /* AT_STATX_FORCE_SYNC: the NFS client revalidates (one GETATTR)
+     * instead of answering from its attribute cache, which would still
+     * show the length from before a pNFS client's direct writes. */
+    memset(&stx, 0, sizeof(stx));
+    if (statx(AT_FDCWD, file_path, AT_STATX_FORCE_SYNC, STATX_SIZE,
+              &stx) != 0) {
+        return (errno == ENOENT || errno == ESTALE) ? MDS_ERR_NOTFOUND
+                                                    : MDS_ERR_IO;
+    }
+    if ((stx.stx_mask & STATX_SIZE) == 0U) {
+        return MDS_ERR_IO;
+    }
+    *length = stx.stx_size;
+    return MDS_OK;
+}
+
 enum mds_status mds_proxy_unlink_ds_file(const struct mds_proxy_ctx *ctx,
                                          uint32_t ds_id,
                                          uint64_t fileid,

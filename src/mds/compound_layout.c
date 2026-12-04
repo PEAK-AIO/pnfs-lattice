@@ -38,6 +38,7 @@
 #include "synth_uid.h"           /* RFC 8435 §2.2.1 synthetic UID derivation */
 #include "mds_op_metrics.h" /* MDS_TIME_CAT_OP probes on the LAYOUTGET path */
 #include "dyn_stripe.h"     /* dynamic striping: region grants */
+#include "object_length.h"  /* HPC-Shared object lengths on size growth */
 
 
 /* -----------------------------------------------------------------------
@@ -3502,6 +3503,12 @@ enum nfs4_status op_layoutcommit(struct compound_data *cd,
 			    dyn_flags_marked(lc_inode.flags)) {
 				(void)dyn_stripe_size_grew(cd->dyn, &lc_inode,
 							   old_size, new_size);
+			} else if (size_grew && cd->olen != NULL &&
+				   object_length_applies(cd->olen, &lc_inode)) {
+				/* Same for the stripe objects of an HPC-Shared
+				 * file (object_length.h), when configured. */
+				(void)object_length_size_grew(cd->olen, &lc_inode,
+							      old_size, new_size);
 			}
 
 			if (merged_mask != 0) {

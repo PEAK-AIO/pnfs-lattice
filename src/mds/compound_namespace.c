@@ -42,6 +42,7 @@
 #include "layout_recall.h"  /* Mark Q5: recall layouts on truncate / unlink */
 #include "mds_op_metrics.h" /* Wave 6 T6.5: time the final-unlink recall */
 #include "dyn_stripe.h"     /* dynamic striping: final-unlink release */
+#include "object_length.h"  /* HPC-Shared object lengths on SETATTR(size) */
 
 #define ACCESS4_READ    0x00000001
 #define ACCESS4_LOOKUP  0x00000002
@@ -1215,17 +1216,26 @@ enum nfs4_status op_setattr(struct compound_data *cd,
 	 * the new size, so bytes past the new end are discarded and a
 	 * later extension reads zeros.  Best effort: a DS that cannot be
 	 * reached is logged by the engine; the catalogue size is the
-	 * authority either way.
+	 * authority either way.  The stripe objects of an HPC-Shared
+	 * file get the same treatment when object_length_sync is on
+	 * (object_length.h).
 	 */
-	if (st == MDS_OK && cd->dyn != NULL &&
+	if (st == MDS_OK && (cd->dyn != NULL || cd->olen != NULL) &&
 	    (op->arg.setattr.mask & MDS_ATTR_SIZE) != 0) {
-		struct mds_inode dyn_post;
+		struct mds_inode size_post;
 
-		if (cat_getattr(cd, cd->current_fh.fileid, &dyn_post) == MDS_OK &&
-		    dyn_post.type == MDS_FTYPE_REG &&
-		    dyn_flags_marked(dyn_post.flags)) {
-			(void)dyn_stripe_truncate(cd->dyn, &dyn_post,
-						  dyn_post.size);
+		if (cat_getattr(cd, cd->current_fh.fileid, &size_post) == MDS_OK &&
+		    size_post.type == MDS_FTYPE_REG) {
+			if (cd->dyn != NULL &&
+			    dyn_flags_marked(size_post.flags)) {
+				(void)dyn_stripe_truncate(cd->dyn, &size_post,
+							  size_post.size);
+			} else if (cd->olen != NULL &&
+				   object_length_applies(cd->olen,
+							 &size_post)) {
+				(void)object_length_set(cd->olen, &size_post,
+							size_post.size);
+			}
 		}
 	}
 	/*

@@ -196,6 +196,7 @@ struct rpc_server {
      * aggregator.  NULL means synchronous LAYOUTCOMMIT (legacy). */
     struct layout_commit_aggregator *lcommit_agg;
     struct dyn_stripe_ctx           *dyn;
+    struct object_length_ctx        *olen;
     struct deleg_table              *dt;
     struct dir_deleg_table          *ddt;
     struct layout_recall            *lr;
@@ -1277,6 +1278,7 @@ wrongsec:
         cd.lcache = srv->lcache;
         cd.lcommit_agg = srv->lcommit_agg;
         cd.dyn = srv->dyn;
+        cd.olen = srv->olen;
         cd.dt = srv->dt;
         cd.ddt = srv->ddt;
         cd.lr = srv->lr;
@@ -2111,6 +2113,7 @@ int rpc_server_create(const struct rpc_server_config *cfg,
     srv->lcache = cfg->lcache;
     srv->lcommit_agg = cfg->lcommit_agg;
     srv->dyn = cfg->dyn;
+    srv->olen = cfg->olen;
     srv->dt = cfg->dt;
     srv->ddt = cfg->ddt;
     srv->lr = cfg->lr;

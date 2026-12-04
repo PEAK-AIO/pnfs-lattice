@@ -259,6 +259,32 @@ static void test_hpc_pending_recovery_scan_key(void)
     unlink(path);
 }
 
+static void test_object_length_sync_key(void)
+{
+    char path[128];
+    struct mds_config cfg;
+    /* Off by default; true / 1 turn it on; refused together with the
+     * legacy wire form, accepted with auto and striped. */
+    ASSERT_EQ(write_tmp_ini("", path), 0);
+    ASSERT_EQ(mds_config_load(path, &cfg), MDS_OK);
+    ASSERT_EQ((int)cfg.object_length_sync, 0);
+    ASSERT_EQ(write_tmp_ini("object_length_sync = true\n", path), 0);
+    ASSERT_EQ(mds_config_load(path, &cfg), MDS_OK);
+    ASSERT_EQ((int)cfg.object_length_sync, 1);
+    ASSERT_EQ(write_tmp_ini("object_length_sync = 1\n"
+                            "hpc_xdr_form = striped\n", path), 0);
+    ASSERT_EQ(mds_config_load(path, &cfg), MDS_OK);
+    ASSERT_EQ((int)cfg.object_length_sync, 1);
+    ASSERT_EQ(write_tmp_ini("object_length_sync = true\n"
+                            "hpc_xdr_form = legacy\n", path), 0);
+    ASSERT_EQ(mds_config_load(path, &cfg), MDS_ERR_INVAL);
+    ASSERT_EQ(write_tmp_ini("object_length_sync = false\n"
+                            "hpc_xdr_form = legacy\n", path), 0);
+    ASSERT_EQ(mds_config_load(path, &cfg), MDS_OK);
+    ASSERT_EQ((int)cfg.object_length_sync, 0);
+    unlink(path);
+}
+
 static void test_mountd_compat_defaults(void)
 {
     char path[128];
@@ -608,6 +634,7 @@ int main(void)
     RUN_TEST(test_out_of_range_rejected);
     RUN_TEST(test_rpc_listener_threads_key);
     RUN_TEST(test_hpc_pending_recovery_scan_key);
+    RUN_TEST(test_object_length_sync_key);
 
     /* mountd_compat keys. */
     RUN_TEST(test_mountd_compat_defaults);

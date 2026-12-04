@@ -1068,6 +1068,17 @@ struct mds_config {
      * the striped form's stripes as mirrors and corrupt data. */
     bool hpc_serve_layouts;                                /**< Default false. */
 
+    /* Keep the stripe objects of HPC-Shared files at the sparse length
+     * the file size needs on each (object_length.h): one zero byte past
+     * an object's last unit when the size grows, exact lengths on
+     * SETATTR(size).  Without it an O_DIRECT read of a never-written
+     * unit below the file size comes back short on the Linux client.
+     * Costs one DS stat (and at most one 1-byte write) per object on
+     * every size growth of such a file.  Refused with hpc_xdr_form =
+     * legacy, whose clients treat the stripes as mirrors.
+     * INI key: object_length_sync = true|false. */
+    bool object_length_sync;                               /**< Default false. */
+
     /* Startup namespace scan that repairs MDS_IFLAG_HPC_CREATE_PENDING
      * rows left by pre-atomic wide-create releases.  The scan walks the
      * whole namespace from the root, so it is opt-in: enable it once
