@@ -609,6 +609,128 @@ static void test_record_dup_and_fh_variety(void)
     passed++;
 }
 
+/* ---- sentinel collisions ---------------------------------------------- */
+
+/*
+ * Repeat the engine's sentinel decision (grow_slot / grow_record_slots:
+ * one byte at need = dyn_slot_local_len() when 0 < need < size) for
+ * every published-region slot and every size on the unit grid, and
+ * collect the distinct offsets where dyn_sentinel_collides() says the
+ * unit at `need` is owned by the same slot index.  The expected sets are
+ * the ones the PMDS handover established with the same geometry code
+ * (sparse_odirect_findings.md section 6.1, evidence 08-lattice-
+ * sentinel-offsets.txt): none for 4/4/16/8, 2/2/16/8, 4/1/16/8 and
+ * 3/3/12/4; units 64 and 568 for 7/1/16/8; unit 16 for 3/1/8/4 (T 4 MiB)
+ * and for 1/1/4/8; units 49 and 70 for 5/1/8/3 (T 16 MiB).
+ */
+static uint32_t collect_collisions(uint64_t threshold,
+                                   const struct dyn_schedule *sched,
+                                   uint64_t *units, uint32_t cap)
+{
+    struct dyn_geom g;
+    uint32_t word = 0;
+    uint32_t count;
+    uint32_t found = 0;
+    uint64_t last_start = 0;
+    uint64_t size_limit;
+    uint32_t region;
+
+    if (!dyn_word_encode(threshold, (uint32_t)MIB, 7, &word) ||
+        !dyn_geom_init(&g, word, sched)) {
+        return UINT32_MAX;
+    }
+    count = dyn_region_count(&g);
+    (void)dyn_region_bounds(&g, count - 1U, &last_start, NULL, NULL);
+    size_limit = last_start + 4ULL * sched->max_width * MIB;
+    for (region = 1; region < count; region++) {
+        uint32_t width = 0;
+        uint32_t slot;
+
+        (void)dyn_region_bounds(&g, region, NULL, NULL, &width);
+        for (slot = 0; slot < width; slot++) {
+            uint64_t reported = UINT64_MAX;
+            uint64_t size;
+
+            for (size = MIB; size <= size_limit; size += MIB) {
+                uint64_t need = dyn_slot_local_len(&g, region, slot, size);
+
+                if (need == 0U || need >= size || need == reported) {
+                    continue;
+                }
+                if (!dyn_sentinel_collides(&g, region, slot, need)) {
+                    continue;
+                }
+                reported = need;
+                if (found < cap) {
+                    units[found] = need / MIB;
+                }
+                found++;
+            }
+        }
+    }
+    return found;
+}
+
+static void test_sentinel_collisions(void)
+{
+    static const struct {
+        uint64_t threshold;
+        struct dyn_schedule sched;
+        uint32_t expected_count;
+        uint64_t expected_units[2];
+    } cases[] = {
+        { 8 * MIB,  { 4, 4, 16, 8 }, 0, { 0, 0 } },
+        { 8 * MIB,  { 2, 2, 16, 8 }, 0, { 0, 0 } },
+        { 8 * MIB,  { 4, 1, 16, 8 }, 0, { 0, 0 } },
+        { 8 * MIB,  { 3, 3, 12, 4 }, 0, { 0, 0 } },
+        { 8 * MIB,  { 7, 1, 16, 8 }, 2, { 64, 568 } },
+        { 4 * MIB,  { 3, 1, 8, 4 },  1, { 16, 0 } },
+        { 8 * MIB,  { 1, 1, 4, 8 },  1, { 16, 0 } },
+        { 16 * MIB, { 5, 1, 8, 3 },  2, { 49, 70 } },
+    };
+    size_t i;
+
+    fprintf(stdout, "  sentinel_collisions:              ");
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint64_t units[2] = { 0, 0 };
+        uint32_t found = collect_collisions(cases[i].threshold,
+                                            &cases[i].sched, units, 2);
+
+        ASSERT_EQ(found, cases[i].expected_count);
+        ASSERT_EQ(units[0], cases[i].expected_units[0]);
+        ASSERT_EQ(units[1], cases[i].expected_units[1]);
+    }
+    /* The owner helper and the predicate on the 7/1/16/8 boundary:
+     * unit 63 is slot 0 of region 1, unit 64 slot 0 of region 2; the
+     * sentinel of (1, 0) at 64 MiB collides, that of (1, 1) at the
+     * same offset (never a real sentinel) does not. */
+    {
+        struct dyn_geom g;
+        struct dyn_schedule s = { 7, 1, 16, 8 };
+        uint32_t word = 0;
+        uint32_t r = 99;
+        uint32_t sl = 99;
+
+        ASSERT_TRUE(dyn_word_encode(8 * MIB, (uint32_t)MIB, 7, &word));
+        ASSERT_TRUE(dyn_geom_init(&g, word, &s));
+        dyn_unit_owner(&g, 63 * MIB, &r, &sl);
+        ASSERT_EQ(r, 1U);
+        ASSERT_EQ(sl, 0U);
+        dyn_unit_owner(&g, 64 * MIB, &r, &sl);
+        ASSERT_EQ(r, 2U);
+        ASSERT_EQ(sl, 0U);
+        ASSERT_TRUE(dyn_sentinel_collides(&g, 1, 0, 64 * MIB));
+        ASSERT_TRUE(!dyn_sentinel_collides(&g, 1, 1, 64 * MIB));
+        /* Inside a region the next unit is another slot's. */
+        ASSERT_TRUE(!dyn_sentinel_collides(&g, 1, 0, 9 * MIB));
+        /* A sentinel below its own region cannot occur: fail closed. */
+        ASSERT_TRUE(dyn_sentinel_collides(&g, 2, 3, 20 * MIB));
+        ASSERT_TRUE(dyn_sentinel_collides(NULL, 1, 0, 64 * MIB));
+    }
+    fprintf(stdout, "PASS\n");
+    passed++;
+}
+
 /* ---- test-only fault specification (dyn_stripe.h) ---------------------- */
 
 static void test_fault_spec(void)
@@ -663,6 +785,7 @@ int main(void)
     test_record_round_trip();
     test_record_rejects();
     test_record_dup_and_fh_variety();
+    test_sentinel_collisions();
     test_fault_spec();
     fprintf(stdout, "%d passed, %d failed\n", passed, failed);
     return failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

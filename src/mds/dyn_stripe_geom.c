@@ -364,6 +364,35 @@ uint64_t dyn_slot_local_len(const struct dyn_geom *geom, uint32_t region,
     return ((j + 1U) * geom->unit < lim) ? (j + 1U) * geom->unit : lim;
 }
 
+void dyn_unit_owner(const struct dyn_geom *geom, uint64_t offset,
+                    uint32_t *owner_region, uint32_t *owner_slot)
+{
+    uint32_t region = dyn_region_of(geom, offset);
+
+    if (owner_region != NULL) {
+        *owner_region = region;
+    }
+    if (owner_slot != NULL) {
+        *owner_slot = dyn_slot_of(geom, region, offset);
+    }
+}
+
+bool dyn_sentinel_collides(const struct dyn_geom *geom, uint32_t region,
+                           uint32_t slot, uint64_t need)
+{
+    uint32_t owner_region = 0;
+    uint32_t owner_slot = 0;
+
+    if (geom == NULL || dyn_region_count(geom) == 0U) {
+        return true;    /* unknown geometry: never write */
+    }
+    dyn_unit_owner(geom, need, &owner_region, &owner_slot);
+    if (owner_region < region) {
+        return true;    /* cannot happen for a real sentinel; fail closed */
+    }
+    return owner_slot == slot;
+}
+
 /* -----------------------------------------------------------------------
  * Grants
  * ----------------------------------------------------------------------- */

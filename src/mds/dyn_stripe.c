@@ -104,6 +104,7 @@ struct dyn_counters {
     _Atomic uint64_t proxy_zero_reads;
     _Atomic uint64_t grow_ok;
     _Atomic uint64_t grow_failed;
+    _Atomic uint64_t grow_skipped;
     _Atomic uint64_t claim_ns_sum;
     _Atomic uint64_t claim_count;
 };
@@ -1247,12 +1248,26 @@ static void gc_object(struct dyn_stripe_ctx *ctx, uint64_t fileid,
  *     object, a slot reused from another region, every object when the
  *     size grows) is only ever grown, with a sentinel: one zero byte
  *     written at the object's needed length.  That offset is the first
- *     byte of the next stripe unit, which belongs to another object in
- *     every region, so no client write can ever collide with it, and a
- *     write never shrinks anything -- unlike a stat-then-truncate, which
- *     could cut a write that landed in between.  The sentinel is never
- *     placed at the file's own end (that byte is client data of the
- *     object holding the last byte, whose length the client set).
+ *     byte of the next stripe unit.  Inside the region that unit is
+ *     another slot's, so another object's, and no client write can
+ *     collide with the byte; a write never shrinks anything -- unlike a
+ *     stat-then-truncate, which could cut a write that landed in
+ *     between.  The sentinel is never placed at the file's own end (that
+ *     byte is client data of the object holding the last byte, whose
+ *     length the client set).
+ *   - at a region boundary the next unit is the first unit of a later
+ *     region, and there the same slot index is the same object (slot 0
+ *     is the region-0 object in every region; a claim reuses slot s of
+ *     a published region as its own slot s): with such a schedule (for
+ *     example 7/1/16/8, where slot 0 owns the last unit of region 1 and
+ *     the first unit of region 2) the byte would land on data the client
+ *     already wrote into the same object.  sentinel_safe() therefore
+ *     proves before every write that the unit at the sentinel offset
+ *     belongs to another object, and the byte is not written when it
+ *     cannot: that object then stays one unit short, so an O_DIRECT read
+ *     of that single never-written unit may come back short, which is
+ *     what every system without object sizing does, and no data can be
+ *     touched.
  * SETATTR(size) is the one path that sets lengths exactly, in both
  * directions (dyn_stripe_truncate).
  */
@@ -1267,9 +1282,73 @@ static enum mds_status sentinel_extend(const struct dyn_stripe_ctx *ctx,
                                   slot->coord, 0U, need, &zero, 1U);
 }
 
+/*
+ * True when the stripe unit at @p need is proven to belong to an object
+ * other than @p slot, the object of (@p region, @p s):
+ *   - another slot index owns it (dyn_sentinel_collides() false): the
+ *     slots of a region are distinct objects, and a later region only
+ *     ever reuses an object under the same index;
+ *   - the same index owns it in a later region whose published record
+ *     names a different (ds, coord) for that slot.
+ * False otherwise: the same object (a width-1 region, or a later region
+ * that reuses this object), a later region that is not published yet
+ * (its claim would reuse this object under that index, and could race
+ * the byte with the client's first data there), or a record that cannot
+ * be read.  Never claims anything.
+ */
+static bool sentinel_safe(struct dyn_stripe_ctx *ctx,
+                          const struct dyn_geom *geom, uint64_t fileid,
+                          uint32_t region, uint32_t s,
+                          const struct dyn_region_slot *slot, uint64_t need)
+{
+    struct dyn_region_record *other = NULL;
+    uint32_t owner_region = 0;
+    uint32_t owner_slot = 0;
+    bool other_object;
+
+    if (!dyn_sentinel_collides(geom, region, s, need)) {
+        return true;
+    }
+    dyn_unit_owner(geom, need, &owner_region, &owner_slot);
+    if (owner_region <= region) {
+        return false;
+    }
+    if (record_lookup(ctx, geom, fileid, owner_region, &other) != MDS_OK) {
+        return false;
+    }
+    if (owner_slot >= other->width) {
+        free(other);
+        return false;   /* record shorter than the geometry: prove nothing */
+    }
+    other_object = other->slots[owner_slot].ds_id != slot->ds_id ||
+                   other->slots[owner_slot].coord != slot->coord;
+    free(other);
+    return other_object;
+}
+
+/* The sentinel of (@p region, @p s) at @p need, when it is proven safe
+ * (sentinel_safe); a skipped write is counted and is not an error. */
+static enum mds_status sentinel_write(struct dyn_stripe_ctx *ctx,
+                                      const struct dyn_geom *geom,
+                                      uint64_t fileid, uint32_t region,
+                                      uint32_t s,
+                                      const struct dyn_region_slot *slot,
+                                      uint64_t need)
+{
+    enum mds_status st;
+
+    if (!sentinel_safe(ctx, geom, fileid, region, s, slot, need)) {
+        counter_add(&ctx->c.grow_skipped, 1);
+        return MDS_OK;
+    }
+    st = sentinel_extend(ctx, fileid, slot, need);
+    counter_add(st == MDS_OK ? &ctx->c.grow_ok : &ctx->c.grow_failed, 1);
+    return st;
+}
+
 /* Grow @p slot of @p region to what @p size needs, unless the object
  * holds the file's last byte (the writer sized it). */
-static enum mds_status grow_slot(const struct dyn_stripe_ctx *ctx,
+static enum mds_status grow_slot(struct dyn_stripe_ctx *ctx,
                                  uint64_t fileid, const struct dyn_geom *geom,
                                  uint32_t region, uint32_t s,
                                  const struct dyn_region_slot *slot,
@@ -1280,7 +1359,7 @@ static enum mds_status grow_slot(const struct dyn_stripe_ctx *ctx,
     if (need == 0U || need >= size) {
         return MDS_OK;
     }
-    return sentinel_extend(ctx, fileid, slot, need);
+    return sentinel_write(ctx, geom, fileid, region, s, slot, need);
 }
 
 /* Create one private object for @p slot on @p ds_id: exclusive create
@@ -1390,7 +1469,7 @@ static void reuse_from_published(struct dyn_stripe_ctx *ctx,
 
 /* Grow the region-0 object and the reused slots to what @p size needs
  * in @p region before the record is published. */
-static enum mds_status grow_reused_slots(const struct dyn_stripe_ctx *ctx,
+static enum mds_status grow_reused_slots(struct dyn_stripe_ctx *ctx,
                                          uint64_t fileid,
                                          const struct dyn_geom *geom,
                                          const struct dyn_region_record *rec,
@@ -2595,12 +2674,11 @@ static enum mds_status grow_record_slots(struct dyn_stripe_ctx *ctx,
             need <= dyn_slot_local_len(geom, rec->region, s, old_size)) {
             continue;
         }
-        st = sentinel_extend(ctx, fileid, &rec->slots[s], need);
+        st = sentinel_write(ctx, geom, fileid, rec->region, s, &rec->slots[s],
+                            need);
         if (st == MDS_OK) {
-            counter_add(&ctx->c.grow_ok, 1);
             continue;
         }
-        counter_add(&ctx->c.grow_failed, 1);
         MDS_LOG_WARN(LOG_COMP_MDS,
                      "dyn_stripe: growing %llu_%u_0 on ds %u to %llu failed (%d)",
                      (unsigned long long)fileid, (unsigned)rec->slots[s].coord,
@@ -2928,6 +3006,7 @@ int dyn_stripe_metrics_render(const struct dyn_stripe_ctx *ctx, char *buf,
         "# TYPE pnfs_mds_dyn_stripe_grow_total counter\n"
         "pnfs_mds_dyn_stripe_grow_total{outcome=\"ok\"} %lu\n"
         "pnfs_mds_dyn_stripe_grow_total{outcome=\"failed\"} %lu\n"
+        "pnfs_mds_dyn_stripe_grow_total{outcome=\"skipped\"} %lu\n"
         "# HELP pnfs_mds_dyn_stripe_claim_seconds_total claim wall time (sum) and count\n"
         "# TYPE pnfs_mds_dyn_stripe_claim_seconds_total counter\n"
         "pnfs_mds_dyn_stripe_claim_seconds_total %.6f\n"
@@ -2942,6 +3021,7 @@ int dyn_stripe_metrics_render(const struct dyn_stripe_ctx *ctx, char *buf,
         C(ahead_skipped), C(ahead_failed), C(ahead_cancelled),
         C(fg_wait_found), C(fg_wait_claim), C(fg_wait_timeout),
         C(escalations), C(proxy_zero_reads), C(grow_ok), C(grow_failed),
+        C(grow_skipped),
         (double)C(claim_ns_sum) / 1e9, C(claim_count));
 #undef C
     if (n < 0 || (size_t)n >= cap) {

@@ -195,6 +195,32 @@ uint32_t dyn_slot_of(const struct dyn_geom *geom, uint32_t region,
 uint64_t dyn_slot_local_len(const struct dyn_geom *geom, uint32_t region,
                             uint32_t slot, uint64_t size);
 
+/**
+ * The (region, slot) owning the stripe unit that holds @p offset:
+ * dyn_region_of() and dyn_slot_of() in one.
+ */
+void dyn_unit_owner(const struct dyn_geom *geom, uint64_t offset,
+                    uint32_t *owner_region, uint32_t *owner_slot);
+
+/**
+ * Sentinel collision test.  The engine keeps the object of (@p region,
+ * @p slot) at its sparse length by writing one zero byte at @p need =
+ * dyn_slot_local_len(), the first byte of the stripe unit after the
+ * object's last unit in the region.  Inside the region that unit is
+ * another slot's, and the slots of one region are distinct objects.
+ * Past the region's end it is the first unit of a later region, where
+ * the same slot index means the same object (slot 0 is the region-0
+ * object everywhere; a claim reuses slot s of a published region as its
+ * own slot s), so the byte could land on data the client already wrote.
+ * True when the unit at @p need is owned by the same slot index, in this
+ * region (width 1) or a later one; the engine then decides from the
+ * later region's record and writes nothing when it cannot prove the
+ * objects differ.  False when the unit belongs to another slot index,
+ * which is always another object.
+ */
+bool dyn_sentinel_collides(const struct dyn_geom *geom, uint32_t region,
+                           uint32_t slot, uint64_t need);
+
 /* ---- grants ---------------------------------------------------------- */
 
 enum dyn_range_status {
