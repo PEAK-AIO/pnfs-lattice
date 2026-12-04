@@ -36,6 +36,7 @@
 #include "ds_prealloc.h"
 #include "quota.h"
 #include "open_state.h"
+#include "stripe_unit_fleet.h"
 
 #include <time.h>
 
@@ -524,15 +525,61 @@ static enum mds_status catalogue_rondb_probe_backend(struct mds_catalogue *cat)
 }
 
 /*
+ * The fleet gate (stripe_unit_fleet.h): the version row is raised only
+ * while every other registered head has published the marker that
+ * proves it runs a build with the 64-bit stripe unit.  A build from
+ * before the guard would log the refusal and serve a wide file with
+ * the low word of its unit; this is the one moment it can be kept
+ * from that.  Fails closed on any read failure.
+ */
+static enum mds_status rondb_wide_units_fleet_gate(struct mds_catalogue *cat,
+						   struct mds_rondb_state *state)
+{
+	struct stripe_unit_fleet_result fleet;
+	enum mds_status st;
+
+	st = stripe_unit_fleet_check(cat, state->mds_id, &fleet);
+	if (st != MDS_OK) {
+		MDS_LOG_ERROR(LOG_COMP_CAT,
+			"stripe_unit_max_bytes is above 2 GiB but the node "
+			"registry or its markers could not be read (%s): the "
+			"schema guard is not raised and this head does not "
+			"start", mds_status_str(st));
+		return st;
+	}
+	if (!fleet.all_aware) {
+		MDS_LOG_ERROR(LOG_COMP_CAT,
+			"stripe_unit_max_bytes is above 2 GiB but head %u (%s, "
+			"boot_epoch=%llu, last heartbeat %llu) has not published "
+			"the 64-bit stripe-unit marker: it runs a build without "
+			"it, or has not started with this release yet.  The "
+			"schema guard is not raised and this head does not "
+			"start.  Upgrade and restart that head first, remove its "
+			"registry row if it is decommissioned, or lower "
+			"stripe_unit_max_bytes",
+			(unsigned)fleet.blocking_id, fleet.blocking_host,
+			(unsigned long long)fleet.blocking_epoch,
+			(unsigned long long)fleet.blocking_heartbeat_ns);
+		return MDS_ERR_NOSUPPORT;
+	}
+	MDS_LOG_INFO(LOG_COMP_CAT,
+		"stripe_unit_max_bytes is above 2 GiB: %u other registered "
+		"head(s) carry the 64-bit stripe-unit marker",
+		(unsigned)fleet.checked);
+	return MDS_OK;
+}
+
+/*
  * Wide-stripe-unit guard (rondb_schema.h, v11): raise the version row
  * once, before the first wide unit can be stored, so a build without the
  * 64-bit stripe unit refuses to start against this cluster from now on.
  * A head that cannot set the guard must not run with the ceiling raised.
  */
 static enum mds_status rondb_bootstrap_wide_units_guard(
-	struct mds_rondb_state *state)
+	struct mds_catalogue *cat, struct mds_rondb_state *state)
 {
 	uint64_t version = 0;
+	enum mds_status st;
 
 	if (rondb_shim_stripe_unit_hi_present(state->handle) != 1) {
 		/* The online ALTER was refused (the table predates the
@@ -555,6 +602,10 @@ static enum mds_status rondb_bootstrap_wide_units_guard(
 	}
 	if (version >= RONDB_SCHEMA_VERSION_WIDE_UNIT) {
 		return MDS_OK;
+	}
+	st = rondb_wide_units_fleet_gate(cat, state);
+	if (st != MDS_OK) {
+		return st;
 	}
 	if (rondb_shim_schema_version_set(state->handle,
 					  RONDB_SCHEMA_VERSION_WIDE_UNIT) != 0) {
@@ -596,7 +647,7 @@ enum mds_status mds_rondb_bootstrap(struct mds_catalogue *cat)
 	}
 
 	if (state->wide_units) {
-		return rondb_bootstrap_wide_units_guard(state);
+		return rondb_bootstrap_wide_units_guard(cat, state);
 	}
 	return MDS_OK;
 }

@@ -438,9 +438,21 @@ head created the file.  On the
 .B rondb
 back end a head started with the ceiling above 2 GiB raises the
 catalogue schema version to 11 (logged WARN); builds without the 64-bit
-stripe unit then refuse to start against that cluster.  Roll back by
-removing every file striped with a unit above 4 GiB - 1 with this build,
-then
+stripe unit then refuse to start against that cluster.  Before raising
+it the head checks the fleet: every head of this release publishes at
+start-up the root xattr
+.BI system.lattice.u64.aware. mds_id
+(its boot epoch) after registering in the node registry, and the
+raise is refused -- the head does not start and the message names the
+blocking head -- while any other registry row lacks a marker equal to
+the row's boot epoch (an older build, or a head not restarted with
+this release yet).  Upgrade and restart every head first, or remove
+the registry row of a decommissioned head.  Builds released before
+this guard do not honour the version row (they log the refusal and
+serve), so never start one against a cluster whose version row is 11,
+not even as a rollback of one head, until the row is back at 10.  Roll
+back by removing every file striped with a unit above 4 GiB - 1 with
+this build, then
 .BR "mds_backend_probe --config <conf> --wide-units-rollback" ,
 which refuses while such a stripe-map header remains and otherwise sets
 the version back to 10.  A cluster whose

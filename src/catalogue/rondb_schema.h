@@ -77,7 +77,11 @@
  *      refused downgrade as fatal.  Builds before this release log the
  *      refusal from the bootstrap and continue once the legacy probe
  *      table answers (main.c's bootstrap retry loop); from this release
- *      on the RonDB probe itself fails on a newer version row. */
+ *      on the RonDB probe itself fails on a newer version row.  The
+ *      row is therefore only raised while every other registered head
+ *      has published the 64-bit stripe-unit marker
+ *      (stripe_unit_fleet.h); an older build that joins or is
+ *      restarted after the raise is an operational error. */
 #define RONDB_SCHEMA_VERSION_WIDE_UNIT  11
 
 /* -----------------------------------------------------------------------

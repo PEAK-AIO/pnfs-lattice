@@ -89,6 +89,7 @@ endif()
 add_executable(test_hpc_shared      unit/test_hpc_shared.c)
 add_executable(test_dyn_stripe_geom unit/test_dyn_stripe_geom.c)
 add_executable(test_object_length   unit/test_object_length.c)
+add_executable(test_stripe_unit_fleet unit/test_stripe_unit_fleet.c)
 if(ENABLE_LAYOUT_CACHE)
     add_executable(test_layout_cache unit/test_layout_cache.c)
 endif()
@@ -158,6 +159,7 @@ foreach(test_target
     test_hpc_shared
     test_dyn_stripe_geom
     test_object_length
+    test_stripe_unit_fleet
     test_layout_cache
     test_layout_commit_aggregator
     test_mountd_compat

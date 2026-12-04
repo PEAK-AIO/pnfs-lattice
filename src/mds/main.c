@@ -67,6 +67,7 @@
 #include "hpc_shared.h"
 #include "dyn_stripe.h"
 #include "object_length.h"
+#include "stripe_unit_fleet.h"
 #include "dyn_scrub.h"
 #include "mds_cluster.h"
 #include "catalog_image.h"
@@ -771,6 +772,22 @@ int main(int argc, char *argv[])
 				"(boot_epoch=%llu)",
 				(unsigned)cfg.self.id,
 				(unsigned long long)mds_boot_epoch);
+			/* The fleet gate's marker (stripe_unit_fleet.h): this
+			 * build knows the 64-bit stripe unit, and says so under
+			 * its registry row.  A head that raises the ceiling
+			 * checks the markers of the others before it raises the
+			 * schema guard.  Published at every ceiling; a failure
+			 * only keeps such a raise from happening elsewhere. */
+			rc = stripe_unit_fleet_publish(cat, cfg.self.id,
+						       mds_boot_epoch);
+			if (rc != MDS_OK) {
+				MDS_LOG_WARN(LOG_COMP_MDS,
+					"64-bit stripe-unit marker not published "
+					"(%s): a head raising "
+					"stripe_unit_max_bytes will not start "
+					"while this row lacks it",
+					mds_status_str(rc));
+			}
 		}
 	}
 
