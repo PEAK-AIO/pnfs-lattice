@@ -948,6 +948,60 @@ static void test_open_create_decode_layout_hint(void)
               (uint32_t)256);
 }
 
+/* WRITE4args on the wire: stateid, offset, stable_how4, counted data. */
+bool decode_op_write(XDR *xdrs, struct nfs4_op *op);
+
+static uint32_t encode_test_write_args(char *buf, uint32_t cap,
+                                       uint32_t stable, const char *payload,
+                                       uint32_t payload_len)
+{
+    XDR enc;
+    struct nfs4_stateid sid;
+    uint64_t offset = 4096;
+
+    memset(&sid, 0, sizeof(sid));
+    xdrmem_ncreate(&enc, buf, cap, XDR_ENCODE);
+    assert(xdr_nfs4_stateid_encode(&enc, &sid));
+    assert(xdr_uint64_t(&enc, &offset));
+    assert(xdr_uint32_t(&enc, &stable));
+    assert(xdr_uint32_t(&enc, &payload_len));
+    assert(xdr_opaque_encode(&enc, payload, payload_len));
+    return xdr_getpos(&enc);
+}
+
+/* The decoder keeps stable_how4 (the proxy WRITE flushes for
+ * DATA_SYNC4 / FILE_SYNC4) and rejects a value outside the enum. */
+static void test_write_decode_stable_how(void)
+{
+    static const uint32_t forms[3] = { UNSTABLE4, DATA_SYNC4, FILE_SYNC4 };
+    char buf[BUF_SIZE];
+    XDR dec;
+    struct nfs4_op op;
+    uint32_t total;
+
+    for (uint32_t i = 0; i < 3; i++) {
+        total = encode_test_write_args(buf, (uint32_t)sizeof(buf), forms[i],
+                                       "data", 4);
+        memset(&op, 0, sizeof(op));
+        op.opnum = OP_WRITE;
+        xdrmem_ncreate(&dec, buf, total, XDR_DECODE);
+        ASSERT_TRUE(decode_op_write(&dec, &op));
+        ASSERT_EQ(op.arg.write.stable, forms[i]);
+        ASSERT_EQ(op.arg.write.offset, (uint64_t)4096);
+        ASSERT_EQ(op.arg.write.data_len, (uint32_t)4);
+        ASSERT_EQ(memcmp(op.arg.write.data, "data", 4), 0);
+        nfs4_op_scratch_release(&op);
+    }
+
+    total = encode_test_write_args(buf, (uint32_t)sizeof(buf), FILE_SYNC4 + 1,
+                                   "data", 4);
+    memset(&op, 0, sizeof(op));
+    op.opnum = OP_WRITE;
+    xdrmem_ncreate(&dec, buf, total, XDR_DECODE);
+    ASSERT_TRUE(!decode_op_write(&dec, &op));
+    nfs4_op_scratch_release(&op);
+}
+
 static bool decode_test_counted_string(XDR *xdrs, char *out, size_t out_sz)
 {
     uint32_t len = 0;
@@ -2679,6 +2733,7 @@ int main(void)
     RUN_TEST(test_copy_source_server_decode);
     RUN_TEST(test_setattr_decode_layout_hint);
     RUN_TEST(test_open_create_decode_layout_hint);
+    RUN_TEST(test_write_decode_stable_how);
 
     /* Compound result encode */
     RUN_TEST(test_compound_result_encode);

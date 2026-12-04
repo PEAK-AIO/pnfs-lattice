@@ -3264,6 +3264,144 @@ static void test_proxy_read_write_compound(void)
 }
 
 /* -----------------------------------------------------------------------
+ * test_proxy_write_stable_commit -- the proxy WRITE reply carries the
+ * stability the data has: UNSTABLE4 for an UNSTABLE4 request (the bytes
+ * sit behind the head's cached DS fd until a flush), FILE_SYNC4 for a
+ * DATA_SYNC4 or FILE_SYNC4 request (flushed before the reply); COMMIT
+ * flushes and returns the server verifier; the bytes are in the DS
+ * object.
+ * ----------------------------------------------------------------------- */
+
+static struct nfs4_op mk_commit(void)
+{
+	struct nfs4_op op;
+
+	memset(&op, 0, sizeof(op));
+	op.opnum = OP_COMMIT;
+	return op;
+}
+
+static void test_proxy_write_stable_commit(void)
+{
+	struct compound_data cd;
+	struct nfs4_op ops[4];
+	struct nfs4_result res[4];
+	memset(res, 0, sizeof(res));
+	struct mds_catalogue *db;
+	struct mds_proxy_ctx *proxy;
+	struct open_state_table *ot;
+	struct nfs4_stateid sid;
+	char *path, *ds_path;
+	char ds_file_path[4200];
+	uint64_t file_fid;
+	uint32_t n;
+	static const struct {
+		uint32_t    stable;
+		uint32_t    committed;
+		const char *data;
+	} cases[3] = {
+		{ UNSTABLE4,  UNSTABLE4,  "unst" },
+		{ DATA_SYNC4, FILE_SYNC4, "dsyn" },
+		{ FILE_SYNC4, FILE_SYNC4, "fsyn" },
+	};
+
+	db = open_test_db(&path);
+	ds_path = make_ds_tmpdir();
+
+	ASSERT_EQ(mds_proxy_ctx_create(&proxy), MDS_OK);
+	ASSERT_EQ(mds_proxy_mount_set(proxy, 1, ds_path), MDS_OK);
+	ASSERT_EQ(open_state_table_init(1, &ot), 0);
+
+	/* A 1x1 file on DS 1 (seeded by open_test_db) with its object. */
+	compound_init(&cd);
+	cd.cat = g_test_cat;
+	cd.prealloc = g_prealloc;
+	ops[0] = mk_sequence();
+	ops[1] = mk_putrootfh();
+	ops[2] = mk_create("stablefile", MDS_FTYPE_REG, 0644);
+	n = compound_process(&cd, ops, res, 3);
+	ASSERT_EQ(n, (uint32_t)3);
+	ASSERT_EQ(res[2].status, NFS4_OK);
+	file_fid = res[2].res.create.inode.fileid;
+	clear_inline_flag(db, file_fid);
+	{
+		struct mds_ds_map_entry sme;
+		struct mds_cat_txn *txn = NULL;
+
+		memset(&sme, 0, sizeof(sme));
+		sme.ds_id = 1;
+		VERIFY(mds_cat_txn_begin(db, MDS_CAT_TXN_WRITE, &txn) == MDS_OK);
+		VERIFY(mds_cat_stripe_map_put(db, txn, file_fid,
+					      1, 65536, 1, &sme) == MDS_OK);
+		VERIFY(mds_cat_txn_commit(txn) == MDS_OK);
+	}
+	ASSERT_EQ(mds_proxy_ensure_ds_file(proxy, 1, file_fid, 0, 0), MDS_OK);
+	ASSERT_EQ(open_state_open(ot, 0x100, NULL, 0, file_fid,
+				  OPEN4_SHARE_ACCESS_BOTH,
+				  OPEN4_SHARE_DENY_NONE, &sid), 0);
+
+	for (uint32_t i = 0; i < 3; i++) {
+		compound_init(&cd);
+		cd.cat = g_test_cat;
+		cd.prealloc = g_prealloc;
+		cd.proxy = proxy;
+		cd.ot = ot;
+		cd.clientid = 0x100;
+		cd.write_verf = 0x5EED0000 + i;
+		ops[0] = mk_sequence();
+		ops[1] = mk_putfh(file_fid);
+		ops[2] = mk_write_op_ex(&sid, (uint64_t)i * 4, cases[i].data, 4);
+		ops[2].arg.write.stable = cases[i].stable;
+
+		n = compound_process(&cd, ops, res, 3);
+		ASSERT_EQ(n, (uint32_t)3);
+		ASSERT_EQ(res[2].status, NFS4_OK);
+		ASSERT_EQ(res[2].res.write.count, (uint32_t)4);
+		ASSERT_EQ(res[2].res.write.committed, cases[i].committed);
+		ASSERT_EQ(res[2].res.write.write_verf, (uint64_t)0x5EED0000 + i);
+	}
+
+	/* COMMIT: flushes the cached write fd, returns the verifier. */
+	compound_init(&cd);
+	cd.cat = g_test_cat;
+	cd.prealloc = g_prealloc;
+	cd.proxy = proxy;
+	cd.ot = ot;
+	cd.clientid = 0x100;
+	cd.write_verf = 0x5EED1234;
+	ops[0] = mk_sequence();
+	ops[1] = mk_putfh(file_fid);
+	ops[2] = mk_commit();
+	n = compound_process(&cd, ops, res, 3);
+	ASSERT_EQ(n, (uint32_t)3);
+	ASSERT_EQ(res[2].status, NFS4_OK);
+	ASSERT_EQ(res[2].res.commit.write_verf, (uint64_t)0x5EED1234);
+
+	/* The three writes are in the DS object, and the size followed. */
+	{
+		char got[13];
+		FILE *rfp;
+		struct mds_inode inode;
+
+		snprintf(ds_file_path, sizeof(ds_file_path), "%s/data/%llu_0_0",
+			 ds_path, (unsigned long long)file_fid);
+		rfp = fopen(ds_file_path, "rb");
+		ASSERT_TRUE(rfp != NULL);
+		ASSERT_EQ(fread(got, 1, 12, rfp), (size_t)12);
+		fclose(rfp);
+		got[12] = '\0';
+		ASSERT_EQ(strcmp(got, "unstdsynfsyn"), 0);
+		ASSERT_EQ(mds_cat_ns_getattr(g_test_cat, file_fid, &inode), MDS_OK);
+		ASSERT_EQ(inode.size, (uint64_t)12);
+	}
+
+	open_state_table_destroy(ot);
+	mds_proxy_ctx_destroy(proxy);
+	close_test_db(db, path);
+	rm_ds_tmpdir(ds_path);
+}
+
+/* -----------------------------------------------------------------------
  * test_read_bad_seqid -- READ with wrong seqid returns BAD_STATEID
  * ----------------------------------------------------------------------- */
 
@@ -6054,6 +6192,7 @@ int main(void)
 	RUN_TEST(test_gc_on_remove);
 	RUN_TEST(test_gc_on_remove_fused);
 	RUN_TEST(test_proxy_read_write_compound);
+	RUN_TEST(test_proxy_write_stable_commit);
 	RUN_TEST(test_read_bad_seqid);
 	RUN_TEST(test_inline_read_bad_stateid_does_not_promote);
 	RUN_TEST(test_inline_write_bad_stateid_does_not_promote);

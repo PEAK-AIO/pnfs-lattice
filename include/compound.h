@@ -853,6 +853,11 @@ struct nfs4_arg_read {
 struct nfs4_arg_write {
 	struct nfs4_stateid stateid;
 	uint64_t            offset;
+	/* stable_how4 the client asked for (RFC 8881 S18.32.1):
+	 * UNSTABLE4, DATA_SYNC4 or FILE_SYNC4; the decoder rejects
+	 * anything else.  A proxy WRITE flushes before replying for
+	 * DATA_SYNC4 and FILE_SYNC4. */
+	uint32_t            stable;
 	uint32_t            data_len;
 	/* Borrowed payload bytes (see nfs4_arg_write_same.data). */
 	const uint8_t      *data;
@@ -1413,7 +1418,10 @@ struct nfs4_res_read {
 
 struct nfs4_res_write {
 	uint32_t count;
-	uint32_t committed;  /**< FILE_SYNC4 = 2 */
+	/** stable_how4 the server achieved: FILE_SYNC4 when the data is
+	 *  durable, UNSTABLE4 when a COMMIT is still needed (the proxy
+	 *  WRITE path replies UNSTABLE4 for an UNSTABLE4 request). */
+	uint32_t committed;
 	uint64_t write_verf; /**< Server write verifier (boot epoch). */
 };
 

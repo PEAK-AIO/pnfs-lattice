@@ -920,7 +920,12 @@ bool decode_op_write(XDR *xdrs, struct nfs4_op *op)
     if (!xdr_uint32_t(xdrs, &stable_how)) {
         return false;
 }
-    /* stable_how: UNSTABLE4=0, DATA_SYNC4=1, FILE_SYNC4=2 — consumed. */
+    /* stable_how4: UNSTABLE4=0, DATA_SYNC4=1, FILE_SYNC4=2 (RFC 8881
+     * S18.32.1); any other value is not a well-formed request. */
+    if (stable_how > FILE_SYNC4) {
+        return false;
+    }
+    a->stable = stable_how;
 
     /* data: length-prefixed opaque. */
     if (!xdr_uint32_t(xdrs, &data_len)) {

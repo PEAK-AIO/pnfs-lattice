@@ -292,6 +292,32 @@ published.  The MDS's own FATTR4_MAXREAD/MAXWRITE advertise
 `min(NFS4_PROXY_IO_MAX, weakest probed DS limit)`: the proxy READ/WRITE
 path serves at most 64 KiB per op, and the DS term is defence in depth.
 Values are process-local by design; nothing is persisted.
+### Proxy I/O stability and cross-head visibility
+The proxy READ/WRITE path (`proxy_io.c`) keeps the DS backing files
+open in an fd cache and goes through the head's kernel NFS mounts of
+the DSs.  A proxy `pwrite()` therefore lands in the head's page cache
+first; the data reaches the data server when the NFS client writes it
+back (fsync, close, or its own writeback timer).  The MDS reports that
+honestly (RFC 8881 S18.32.3): a proxy WRITE with `stable_how4 =
+UNSTABLE4` replies `committed = UNSTABLE4`, and the client's COMMIT
+(`op_commit`) fsyncs the file's cached write fds before returning the
+verifier; a WRITE asking for `DATA_SYNC4` or `FILE_SYNC4` is flushed
+before its reply and answers `FILE_SYNC4`.  A flush failure fails the
+WRITE or COMMIT with `NFS4ERR_IO` so the client re-sends the data.
+Writes of dynamically striped files go through open/write/close per
+region object and are durable at the reply (`FILE_SYNC4`).
+
+The reading side follows NFS close-to-open: an OPEN drops the head's
+cached read fds of the file, so the next proxy READ reopens the DS
+objects and the NFS client revalidates them on the data server; the
+last CLOSE on a head drops all of the file's cached fds (closing a
+write fd writes back and commits).  A reader that opens the file after
+the writer's fsync/COMMIT therefore sees the data on any head.  A
+reader that already had the file open on another head keeps reading
+through that head's page cache until the DS mount's attribute cache
+expires (nfs(5) `acregmax`, 60 s by default on the NFSv3 DS mounts),
+the same bound NFS gives any two clients of the same server; mount the
+DSs with a smaller `actimeo` on the heads when that window matters.
 ### Final-unlink GC
 When `op_remove` drops the last link of a regular file
 (`compound_namespace.c` → `enqueue_gc_for_final_unlink`), the MDS:

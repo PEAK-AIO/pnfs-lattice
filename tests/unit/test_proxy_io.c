@@ -9,6 +9,7 @@
  * and mirror-aware path without real NFS.
  */
 
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -900,6 +901,96 @@ static void test_proxy_dyn_helpers(void)
     rm_ds_dir(ds_path);
 }
 
+/* -----------------------------------------------------------------------
+ * Per-file flush and fd drop: a write leaves its DS fd cached; the
+ * flush fsyncs it in place (the fd stays cached), the drop closes it
+ * (observable as the process's open fd count), and I/O after a drop
+ * reopens the object.  Unknown files and NULL contexts are harmless.
+ * ----------------------------------------------------------------------- */
+
+/** Number of open fds of this process (Linux /proc). */
+static long count_open_fds(void)
+{
+    DIR *dir = opendir("/proc/self/fd");
+    long n = 0;
+
+    ASSERT_TRUE(dir != NULL);
+    while (readdir(dir) != NULL) {
+        n++;
+    }
+    closedir(dir);
+    return n;    /* includes the directory's own fd: a constant offset */
+}
+
+static void test_proxy_flush_and_drop(void)
+{
+    struct mds_catalogue *db;
+    struct mds_proxy_ctx *proxy;
+    char *db_path, *ds_path;
+    const uint64_t fileid = 300;
+    const char *first = "first";
+    const char *second = "second";
+    uint8_t buf[64];
+    uint32_t bytes;
+    bool eof;
+    long fds_idle;
+
+    db = open_test_db(&db_path);
+    ds_path = make_ds_dir();
+    ASSERT_EQ(mds_proxy_ctx_create(&proxy), MDS_OK);
+    ASSERT_EQ(mds_proxy_mount_set(proxy, 1, ds_path), MDS_OK);
+    setup_single_stripe(db, 1, fileid, 65536);
+    ASSERT_EQ(mds_proxy_ensure_ds_file(proxy, 1, fileid, 0, 0), MDS_OK);
+    fds_idle = count_open_fds();
+
+    /* Nothing cached: a flush and a drop are no-ops that succeed. */
+    ASSERT_EQ(mds_proxy_flush_fileid(proxy, fileid), MDS_OK);
+    mds_proxy_fd_cache_drop_file(proxy, fileid, MDS_PROXY_DROP_ALL_FDS);
+    ASSERT_EQ(count_open_fds(), fds_idle);
+    ASSERT_EQ(mds_proxy_flush_fileid(NULL, fileid), MDS_ERR_INVAL);
+    mds_proxy_fd_cache_drop_file(NULL, fileid, MDS_PROXY_DROP_ALL_FDS);
+
+    /* A write caches its fd; the flush keeps it cached. */
+    ASSERT_EQ(mds_proxy_write(proxy, db, fileid, 0, first, 5, &bytes), MDS_OK);
+    ASSERT_EQ(bytes, 5U);
+    ASSERT_EQ(count_open_fds(), fds_idle + 1);
+    ASSERT_EQ(mds_proxy_flush_fileid(proxy, fileid), MDS_OK);
+    ASSERT_EQ(count_open_fds(), fds_idle + 1);
+    /* Another file's drop leaves it alone. */
+    mds_proxy_fd_cache_drop_file(proxy, fileid + 1, MDS_PROXY_DROP_ALL_FDS);
+    ASSERT_EQ(count_open_fds(), fds_idle + 1);
+
+    /* A read caches a second fd; dropping the read fds closes only it. */
+    memset(buf, 0, sizeof(buf));
+    ASSERT_EQ(mds_proxy_read(proxy, db, fileid, 5, 0, 5, buf, &bytes, &eof),
+              MDS_OK);
+    ASSERT_EQ(bytes, 5U);
+    ASSERT_EQ(memcmp(buf, first, 5), 0);
+    ASSERT_EQ(count_open_fds(), fds_idle + 2);
+    mds_proxy_fd_cache_drop_file(proxy, fileid, MDS_PROXY_DROP_READ_FDS);
+    ASSERT_EQ(count_open_fds(), fds_idle + 1);
+
+    /* Dropping everything closes the write fd too; I/O afterwards
+     * reopens the object and sees the data. */
+    mds_proxy_fd_cache_drop_file(proxy, fileid, MDS_PROXY_DROP_ALL_FDS);
+    ASSERT_EQ(count_open_fds(), fds_idle);
+    ASSERT_EQ(mds_proxy_write(proxy, db, fileid, 5, second, 6, &bytes), MDS_OK);
+    ASSERT_EQ(bytes, 6U);
+    ASSERT_EQ(mds_proxy_flush_fileid(proxy, fileid), MDS_OK);
+    memset(buf, 0, sizeof(buf));
+    ASSERT_EQ(mds_proxy_read(proxy, db, fileid, 11, 0, 11, buf, &bytes, &eof),
+              MDS_OK);
+    ASSERT_EQ(bytes, 11U);
+    ASSERT_EQ(memcmp(buf, "firstsecond", 11), 0);
+    ASSERT_TRUE(eof);
+    ASSERT_EQ(count_open_fds(), fds_idle + 2);
+
+    mds_proxy_ctx_destroy(proxy);
+    ASSERT_EQ(count_open_fds(), fds_idle);
+    close_test_db(db, db_path);
+    rm_ds_dir(ds_path);
+}
+
 int main(void)
 {
     fprintf(stdout, "Running proxy I/O tests:\n");
@@ -915,6 +1006,7 @@ int main(void)
     RUN_TEST(test_proxy_read_mirror_failover);
     RUN_TEST(test_proxy_wide_unit_boundary);
     RUN_TEST(test_proxy_dyn_helpers);
+    RUN_TEST(test_proxy_flush_and_drop);
 
     fprintf(stdout, "\n%d/%d tests passed.\n", tests_passed, tests_run);
     return (tests_passed == tests_run) ? 0 : 1;
