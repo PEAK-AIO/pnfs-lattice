@@ -98,7 +98,7 @@ static void rm_ds_dir(char *path)
 static void setup_single_stripe(struct mds_catalogue *db,
                                 uint32_t ds_id,
                                 uint64_t fileid,
-                                uint32_t stripe_unit)
+                                uint64_t stripe_unit)
 {
     struct mds_cat_txn *txn = NULL;
     struct mds_ds_info info;
@@ -130,7 +130,7 @@ static void setup_mirrored_stripe(struct mds_catalogue *db,
                                   uint32_t ds_id_a,
                                   uint32_t ds_id_b,
                                   uint64_t fileid,
-                                  uint32_t stripe_unit)
+                                  uint64_t stripe_unit)
 {
     struct mds_cat_txn *txn = NULL;
     struct mds_ds_info info;
@@ -173,7 +173,7 @@ static void setup_mirrored_stripe(struct mds_catalogue *db,
 static void setup_wide_stripe(struct mds_catalogue *db,
                               uint32_t ds0, uint32_t ds1,
                               uint64_t fileid,
-                              uint32_t stripe_unit)
+                              uint64_t stripe_unit)
 {
     struct mds_cat_txn *txn = NULL;
     struct mds_ds_info info;
@@ -521,6 +521,119 @@ static void test_proxy_read_mirror_failover(void)
     rm_ds_dir(ds_b_path);
 }
 
+/* ----------------------------------------------------------------------- */
+/* test_proxy_wide_unit_boundary -- a two-stripe file with a 64 GiB unit.
+ *
+ * Writes straddling the 64 GiB and 128 GiB boundaries land in both
+ * objects at their logical (sparse) offsets and read back byte for
+ * byte; a hole between them reads as zeros in range.  The second half
+ * of each write starts exactly at a boundary, where the rest of the
+ * unit is a whole 64 GiB: the former 32-bit clamp of that remainder
+ * made the chunk 0 and the loop endless, so the test is bounded by an
+ * alarm.  Only the written pages are allocated (sparse objects). */
+/* ----------------------------------------------------------------------- */
+
+static void verify_object_bytes(const char *ds_path, uint64_t fileid,
+                                uint32_t stripe, uint64_t local_off,
+                                const uint8_t *expect, size_t len)
+{
+    char path[4200];
+    uint8_t got[4096];
+    FILE *rfp;
+
+    ASSERT_TRUE(len <= sizeof(got));
+    snprintf(path, sizeof(path), "%s/data/%" PRIu64 "_%u_0",
+             ds_path, fileid, stripe);
+    rfp = fopen(path, "rb");
+    ASSERT_TRUE(rfp != NULL);
+    ASSERT_EQ(fseeko(rfp, (off_t)local_off, SEEK_SET), 0);
+    ASSERT_EQ(fread(got, 1, len, rfp), len);
+    fclose(rfp);
+    ASSERT_EQ(memcmp(got, expect, len), 0);
+}
+
+static void test_proxy_wide_unit_boundary(void)
+{
+    struct mds_catalogue *db;
+    struct mds_proxy_ctx *proxy;
+    char *db_path, *ds0_path, *ds1_path;
+    const uint64_t fileid = 470;
+    const uint64_t stripe_unit = 64ULL << 30;
+    const uint64_t first = stripe_unit;          /* stripe 0 -> stripe 1 */
+    const uint64_t second = 2U * stripe_unit;    /* stripe 1 -> stripe 0 */
+    const uint32_t half = 4096;
+    const uint64_t logical_size = second + half;
+    uint8_t payload[2 * 4096];
+    uint8_t buf[2 * 4096];
+    uint32_t bytes;
+    uint64_t index;
+    bool eof;
+
+    /* A regression of the chunk clamp loops forever: fail instead. */
+    alarm(120);
+
+    for (index = 0; index < sizeof(payload); index++) {
+        payload[index] = (uint8_t)(index * 7U + 3U);
+    }
+
+    db = open_test_db(&db_path);
+    ds0_path = make_ds_dir();
+    ds1_path = make_ds_dir();
+
+    ASSERT_EQ(mds_proxy_ctx_create(&proxy), MDS_OK);
+    ASSERT_EQ(mds_proxy_mount_set(proxy, 1, ds0_path), MDS_OK);
+    ASSERT_EQ(mds_proxy_mount_set(proxy, 2, ds1_path), MDS_OK);
+    setup_wide_stripe(db, 1, 2, fileid, stripe_unit);
+    ASSERT_EQ(mds_proxy_ensure_ds_file(proxy, 1, fileid, 0, 0), MDS_OK);
+    ASSERT_EQ(mds_proxy_ensure_ds_file(proxy, 2, fileid, 1, 0), MDS_OK);
+
+    /* Across 64 GiB: the first half ends stripe 0, the second half
+     * starts stripe 1 at its boundary. */
+    ASSERT_EQ(mds_proxy_write(proxy, db, fileid, first - half,
+              payload, sizeof(payload), &bytes), MDS_OK);
+    ASSERT_EQ(bytes, (uint32_t)sizeof(payload));
+    /* Across 128 GiB: back from stripe 1 into stripe 0. */
+    ASSERT_EQ(mds_proxy_write(proxy, db, fileid, second - half,
+              payload, sizeof(payload), &bytes), MDS_OK);
+    ASSERT_EQ(bytes, (uint32_t)sizeof(payload));
+
+    /* Each half sits in its own object at the logical offset. */
+    verify_object_bytes(ds0_path, fileid, 0, first - half, payload, half);
+    verify_object_bytes(ds1_path, fileid, 1, first, payload + half, half);
+    verify_object_bytes(ds1_path, fileid, 1, second - half, payload, half);
+    verify_object_bytes(ds0_path, fileid, 0, second, payload + half, half);
+
+    /* Both writes read back through the proxy byte for byte. */
+    memset(buf, 0xFF, sizeof(buf));
+    ASSERT_EQ(mds_proxy_read(proxy, db, fileid, logical_size, first - half,
+              (uint32_t)sizeof(buf), buf, &bytes, &eof), MDS_OK);
+    ASSERT_EQ(bytes, (uint32_t)sizeof(buf));
+    ASSERT_TRUE(!eof);
+    ASSERT_EQ(memcmp(buf, payload, sizeof(payload)), 0);
+    memset(buf, 0xFF, sizeof(buf));
+    ASSERT_EQ(mds_proxy_read(proxy, db, fileid, logical_size, second - half,
+              (uint32_t)sizeof(buf), buf, &bytes, &eof), MDS_OK);
+    ASSERT_EQ(bytes, (uint32_t)sizeof(buf));
+    ASSERT_TRUE(eof);
+    ASSERT_EQ(memcmp(buf, payload, sizeof(payload)), 0);
+
+    /* A hole inside stripe 1 (96 GiB) is an in-range zero read. */
+    memset(buf, 0xFF, sizeof(buf));
+    ASSERT_EQ(mds_proxy_read(proxy, db, fileid, logical_size, 96ULL << 30,
+              half, buf, &bytes, &eof), MDS_OK);
+    ASSERT_EQ(bytes, half);
+    ASSERT_TRUE(!eof);
+    for (index = 0; index < half; index++) {
+        ASSERT_EQ(buf[index], (uint8_t)0);
+    }
+
+    alarm(0);
+    mds_proxy_ctx_destroy(proxy);
+    close_test_db(db, db_path);
+    rm_ds_dir(ds0_path);
+    rm_ds_dir(ds1_path);
+}
+
 /* -----------------------------------------------------------------------
  * File-handle extraction.  The payload of name_to_handle_at() on an NFS
  * mount is the Linux NFS client's export handle (fs/nfs/export.c,
@@ -800,6 +913,7 @@ int main(void)
     RUN_TEST(test_proxy_sparse_stripe_addr);
     RUN_TEST(test_proxy_read_sparse_holes);
     RUN_TEST(test_proxy_read_mirror_failover);
+    RUN_TEST(test_proxy_wide_unit_boundary);
     RUN_TEST(test_proxy_dyn_helpers);
 
     fprintf(stdout, "\n%d/%d tests passed.\n", tests_passed, tests_run);

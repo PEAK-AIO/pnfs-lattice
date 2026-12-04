@@ -30,6 +30,7 @@
 #include "layout_recall.h"
 #include "ds_io_limits.h"
 #include "mds_metrics.h"
+#include "dyn_stripe.h"
 
 /* -----------------------------------------------------------------------
  * Test helpers
@@ -200,9 +201,15 @@ static void close_test_cat(struct mds_catalogue *cat, char *path)
 enum nfs4_status layout_select_grant_range(
 	const struct nfs4_arg_layoutget *a,
 	const struct mds_inode *inode,
-	uint32_t configured_stripe_unit,
+	uint64_t configured_stripe_unit,
 	uint64_t *grant_offset,
 	uint64_t *grant_length);
+/* Same arrangement for the LAYOUTGET stripe-unit ceiling decision. */
+enum nfs4_status layout_stripe_unit_status(uint64_t fileid,
+					   uint32_t layout_type,
+					   uint32_t stripe_count,
+					   uint64_t stripe_unit,
+					   bool dyn_file);
 
 static char *make_ds_tmpdir(void);
 static void rm_ds_tmpdir(char *p);
@@ -558,7 +565,7 @@ static void test_layoutget_ds_pending_without_proxy_unavailable(void)
 	struct mds_inode inode;
 	struct mds_ds_map_entry *entries = NULL;
 	uint32_t stripe_count = 0;
-	uint32_t stripe_unit = 0;
+	uint64_t stripe_unit = 0;
 	uint32_t mirror_count = 0;
 	uint32_t n;
 	uint64_t fileid;
@@ -2247,6 +2254,306 @@ static void test_layoutget_maxcount_toosmall_revokes_layout_state(void)
 	ASSERT_EQ(scan.hits, (uint32_t)0);
 	ASSERT_EQ(scan.saw_unexpected, false);
 
+	close_test_db(db, path);
+}
+
+/* -----------------------------------------------------------------------
+ * test_layout_stripe_unit_ceiling -- the LAYOUTGET stripe-unit ceiling
+ * decision (layout_stripe_unit_status) and its setter.
+ * ----------------------------------------------------------------------- */
+
+static void test_layout_stripe_unit_ceiling(void)
+{
+	const uint64_t two_gib = 1ULL << 31;
+	const uint64_t four_gib = 1ULL << 32;
+	const uint64_t wide = 64ULL << 30;
+
+	/* The default ceiling is 2 GiB. */
+	ASSERT_TRUE(compound_layout_stripe_unit_max() == two_gib);
+
+	/* Flex-files, more than one stripe: at the ceiling granted,
+	 * above it refused. */
+	ASSERT_EQ(layout_stripe_unit_status(1, LAYOUT4_FLEX_FILES, 2,
+					    two_gib, false), NFS4_OK);
+	ASSERT_EQ(layout_stripe_unit_status(1, LAYOUT4_FLEX_FILES, 2,
+					    two_gib + 1U, false),
+		  NFS4ERR_LAYOUTUNAVAILABLE);
+	ASSERT_EQ(layout_stripe_unit_status(1, LAYOUT4_FLEX_FILES, 2,
+					    four_gib, false),
+		  NFS4ERR_LAYOUTUNAVAILABLE);
+	ASSERT_EQ(layout_stripe_unit_status(1, LAYOUT4_FLEX_FILES, 128,
+					    wide, false),
+		  NFS4ERR_LAYOUTUNAVAILABLE);
+
+	/* A single stripe has no divisor on the client: any unit. */
+	ASSERT_EQ(layout_stripe_unit_status(1, LAYOUT4_FLEX_FILES, 1,
+					    wide, false), NFS4_OK);
+	ASSERT_EQ(layout_stripe_unit_status(1, LAYOUT4_FLEX_FILES, 1,
+					    1ULL << 40, false), NFS4_OK);
+
+	/* A dynamic file is judged whole-file, its one-stripe region 0
+	 * included; at or below the ceiling it passes. */
+	ASSERT_EQ(layout_stripe_unit_status(1, LAYOUT4_FLEX_FILES, 1,
+					    wide, true),
+		  NFS4ERR_LAYOUTUNAVAILABLE);
+	ASSERT_EQ(layout_stripe_unit_status(1, LAYOUT4_FLEX_FILES, 0,
+					    two_gib, true), NFS4_OK);
+
+	/* Files layout: nfl_util's 31 bits, whatever the count. */
+	ASSERT_EQ(layout_stripe_unit_status(1, LAYOUT4_NFSV4_1_FILES, 1,
+					    NFS4_FILES_LAYOUT_STRIPE_UNIT_MAX,
+					    false), NFS4_OK);
+	ASSERT_EQ(layout_stripe_unit_status(1, LAYOUT4_NFSV4_1_FILES, 1,
+					    two_gib, false),
+		  NFS4ERR_LAYOUTUNAVAILABLE);
+	ASSERT_EQ(layout_stripe_unit_status(1, LAYOUT4_NFSV4_1_FILES, 2,
+					    1ULL << 20, false), NFS4_OK);
+
+	/* Raising the ceiling admits units up to it, flex-files only. */
+	compound_layout_set_stripe_unit_max(wide);
+	ASSERT_TRUE(compound_layout_stripe_unit_max() == wide);
+	ASSERT_EQ(layout_stripe_unit_status(1, LAYOUT4_FLEX_FILES, 2,
+					    wide, false), NFS4_OK);
+	ASSERT_EQ(layout_stripe_unit_status(1, LAYOUT4_FLEX_FILES, 2,
+					    wide * 2U, false),
+		  NFS4ERR_LAYOUTUNAVAILABLE);
+	ASSERT_EQ(layout_stripe_unit_status(1, LAYOUT4_FLEX_FILES, 1,
+					    wide, true), NFS4_OK);
+	ASSERT_EQ(layout_stripe_unit_status(1, LAYOUT4_NFSV4_1_FILES, 2,
+					    two_gib, false),
+		  NFS4ERR_LAYOUTUNAVAILABLE);
+
+	/* An out-of-range value is ignored: the ceiling never widens or
+	 * narrows by accident. */
+	compound_layout_set_stripe_unit_max(wide + 1U);  /* not a power of two */
+	compound_layout_set_stripe_unit_max(1ULL << 30);  /* below the default */
+	compound_layout_set_stripe_unit_max(1ULL << 41);  /* above the build limit */
+	compound_layout_set_stripe_unit_max(0);
+	ASSERT_TRUE(compound_layout_stripe_unit_max() == wide);
+
+	/* Back to the default for the tests that follow. */
+	compound_layout_set_stripe_unit_max(MDS_STRIPE_UNIT_MAX_DEFAULT);
+	ASSERT_TRUE(compound_layout_stripe_unit_max() ==
+		    MDS_STRIPE_UNIT_MAX_DEFAULT);
+}
+
+/* -----------------------------------------------------------------------
+ * test_layoutget_wide_unit_ceiling -- end to end.
+ *
+ * A two-stripe file with a 4 GiB unit gets NFS4ERR_LAYOUTUNAVAILABLE at
+ * the default ceiling and its grant row is revoked (nothing is left in
+ * layout_state or the DS index, as after NFS4ERR_TOOSMALL); with the
+ * ceiling raised the same LAYOUTGET is granted and carries the unit.  A
+ * single-stripe file with a 64 GiB unit is granted at the default.
+ * ----------------------------------------------------------------------- */
+
+static uint64_t ceiling_create_file(struct mds_catalogue *db,
+				    const char *name)
+{
+	struct compound_data cd;
+	struct nfs4_op ops[3];
+	struct nfs4_result res[3];
+	uint64_t fileid;
+
+	memset(res, 0, sizeof(res));
+	compound_init(&cd);
+	cd.cat = g_test_cat;
+	cd.prealloc = g_prealloc;
+	ops[0] = mk_sequence();
+	ops[1] = mk_putrootfh();
+	ops[2] = mk_create(name, MDS_FTYPE_REG, 0644);
+	VERIFY(compound_process(&cd, ops, res, 3) == 3);
+	VERIFY(res[2].status == NFS4_OK);
+	fileid = res[2].res.create.inode.fileid;
+	clear_inline_flag(db, fileid);
+	return fileid;
+}
+
+/* Stripe i lives on DS i + 1 (seeded by the caller), FH-ready. */
+static void ceiling_put_stripe_map(struct mds_catalogue *db, uint64_t fileid,
+				   uint32_t stripe_count, uint64_t stripe_unit)
+{
+	struct mds_ds_map_entry sme[2];
+	struct mds_cat_txn *txn = NULL;
+	uint32_t i;
+
+	VERIFY(stripe_count >= 1 && stripe_count <= 2);
+	memset(sme, 0, sizeof(sme));
+	for (i = 0; i < stripe_count; i++) {
+		sme[i].ds_id = i + 1;
+		sme[i].nfs_fh_len = 4;
+		memcpy(sme[i].nfs_fh, (i == 0) ? "fh01" : "fh02", 4);
+	}
+	VERIFY(mds_cat_txn_begin(db, MDS_CAT_TXN_WRITE, &txn) == MDS_OK);
+	VERIFY(mds_cat_stripe_map_put(db, txn, fileid, stripe_count,
+				      stripe_unit, 1, sme) == MDS_OK);
+	VERIFY(mds_cat_txn_commit(txn) == MDS_OK);
+}
+
+/* One flex-files LAYOUTGET; the granted unit (if any) in *unit_out.
+ * @a dyn is the dynamic striping engine, NULL for a fixed-width file. */
+static enum nfs4_status ceiling_layoutget(uint64_t fileid,
+					  struct dyn_stripe_ctx *dyn,
+					  uint64_t *unit_out)
+{
+	struct compound_data cd;
+	struct nfs4_op ops[3];
+	struct nfs4_result res[3];
+	enum nfs4_status status;
+
+	memset(res, 0, sizeof(res));
+	compound_init(&cd);
+	cd.cat = g_test_cat;
+	cd.prealloc = g_prealloc;
+	cd.dyn = dyn;
+	cd.cfg_serve_layouts = true;
+	cd.clientid = 1234;
+	ops[0] = mk_sequence();
+	ops[1] = mk_putfh(fileid);
+	ops[2] = mk_layoutget(LAYOUTIOMODE4_RW);
+	ops[2].arg.layoutget.layout_type = LAYOUT4_FLEX_FILES;
+	VERIFY(compound_process(&cd, ops, res, 3) == 3);
+	status = res[2].status;
+	*unit_out = res[2].res.layoutget.stripe_unit;
+	if (status == NFS4_OK) {
+		nfs4_res_layoutget_destroy(&res[2].res.layoutget);
+	}
+	return status;
+}
+
+static void test_layoutget_wide_unit_ceiling(void)
+{
+	struct mds_catalogue *db;
+	struct compound_layout_idx_scan_ctx scan;
+	bool has_layout = true;
+	uint64_t two_stripes;
+	uint64_t one_stripe;
+	uint64_t unit = 0;
+	char *path;
+
+	db = open_test_db(&path);
+	seed_patched_ready_ds(db, 1, "10.0.0.1:/export1");
+	seed_ds_provision(db, 1);
+	seed_patched_ready_ds(db, 2, "10.0.0.2:/export2");
+	seed_ds_provision(db, 2);
+
+	two_stripes = ceiling_create_file(db, "wide_two_stripes");
+	ceiling_put_stripe_map(db, two_stripes, 2, 1ULL << 32);
+	one_stripe = ceiling_create_file(db, "wide_one_stripe");
+	ceiling_put_stripe_map(db, one_stripe, 1, 64ULL << 30);
+
+	/* Default ceiling (2 GiB): the two-stripe 4 GiB file is refused
+	 * and leaves no layout state behind. */
+	ASSERT_TRUE(compound_layout_stripe_unit_max() ==
+		    MDS_STRIPE_UNIT_MAX_DEFAULT);
+	ASSERT_EQ(ceiling_layoutget(two_stripes, NULL, &unit),
+		  NFS4ERR_LAYOUTUNAVAILABLE);
+	ASSERT_EQ(mds_coord_layout_scan_for_file(g_test_cat, two_stripes,
+						 &has_layout), MDS_OK);
+	ASSERT_EQ(has_layout, false);
+	memset(&scan, 0, sizeof(scan));
+	scan.expected_clientid = 1234;
+	scan.expected_fileid = two_stripes;
+	ASSERT_EQ(mds_coord_ds_layout_idx_scan(g_test_cat, 1,
+					       compound_layout_idx_scan_cb,
+					       &scan), MDS_OK);
+	ASSERT_EQ(scan.hits, (uint32_t)0);
+	ASSERT_EQ(scan.saw_unexpected, false);
+
+	/* The single-stripe 64 GiB file is granted at the default. */
+	ASSERT_EQ(ceiling_layoutget(one_stripe, NULL, &unit), NFS4_OK);
+	ASSERT_TRUE(unit == (64ULL << 30));
+
+	/* Ceiling raised to 64 GiB: the two-stripe file is granted with
+	 * its unit on the result. */
+	compound_layout_set_stripe_unit_max(64ULL << 30);
+	ASSERT_EQ(ceiling_layoutget(two_stripes, NULL, &unit), NFS4_OK);
+	ASSERT_TRUE(unit == (1ULL << 32));
+	compound_layout_set_stripe_unit_max(MDS_STRIPE_UNIT_MAX_DEFAULT);
+
+	close_test_db(db, path);
+}
+
+/* -----------------------------------------------------------------------
+ * test_layoutget_dyn_wide_unit_whole_file -- a dynamically striped file
+ * whose unit (64 GiB, T = U) is above the ceiling gets no layout at all:
+ * region 0 is a single stripe and would pass a per-grant check, but the
+ * later regions are multi-stripe and the client must use one I/O path
+ * for the whole file.  Nothing is granted or claimed.  With the ceiling
+ * raised, region 0 is granted and carries the unit.
+ * ----------------------------------------------------------------------- */
+
+static void test_layoutget_dyn_wide_unit_whole_file(void)
+{
+	struct mds_catalogue *db;
+	struct mds_config cfg;
+	struct dyn_stripe_deps deps;
+	struct dyn_stripe_ctx *dyn = NULL;
+	struct mds_cat_txn *txn = NULL;
+	struct mds_inode inode;
+	bool has_layout = true;
+	uint64_t fileid;
+	uint64_t unit = 0;
+	uint32_t word = 0;
+	char cfg_path[128];
+	FILE *wfp;
+	char *path;
+
+	db = open_test_db(&path);
+	seed_patched_ready_ds(db, 1, "10.0.0.1:/export1");
+	seed_ds_provision(db, 1);
+
+	/* An engine configured for T = U = 64 GiB (the creating head had
+	 * its ceiling raised; this head's ceiling is the default). */
+	(void)snprintf(cfg_path, sizeof(cfg_path), "/tmp/pnfs-dyn-cfg-%d.conf",
+		       (int)getpid());
+	wfp = fopen(cfg_path, "w");
+	VERIFY(wfp != NULL);
+	fputs("dyn_stripe_enabled = true\n"
+	      "stripe_unit_max_bytes = 68719476736\n"
+	      "dyn_stripe_threshold_bytes = 68719476736\n"
+	      "dyn_stripe_unit_bytes = 68719476736\n"
+	      "dyn_stripe_hint_bytes = 0\n"
+	      "dyn_stripe_lead_bytes = 0\n"
+	      "dyn_stripe_trigger = off\n"
+	      "dyn_stripe_ahead = off\n", wfp);
+	fclose(wfp);
+	VERIFY(mds_config_load(cfg_path, &cfg) == MDS_OK);
+	unlink(cfg_path);
+	memset(&deps, 0, sizeof(deps));
+	deps.cat = g_test_cat;
+	deps.mds_id = 1;
+	deps.boot_epoch = 1;
+	VERIFY(dyn_stripe_create(&cfg, &deps, &dyn) == MDS_OK);
+
+	/* Region 0 of the file is one stripe, FH-ready; the geometry word
+	 * marks the inode as the engine would at create. */
+	fileid = ceiling_create_file(db, "dyn_wide");
+	ceiling_put_stripe_map(db, fileid, 1, 64ULL << 30);
+	VERIFY(dyn_word_encode(64ULL << 30, 64ULL << 30,
+			       cfg.dyn_stripe.schedule_code, &word));
+	VERIFY(mds_cat_ns_getattr(g_test_cat, fileid, &inode) == MDS_OK);
+	inode.flags |= word;
+	VERIFY(mds_cat_txn_begin(db, MDS_CAT_TXN_WRITE, &txn) == MDS_OK);
+	VERIFY(mds_cat_inode_put(db, txn, &inode) == MDS_OK);
+	VERIFY(mds_cat_txn_commit(txn) == 0);
+
+	/* Default ceiling: refused for region 0 too, nothing granted. */
+	ASSERT_TRUE(compound_layout_stripe_unit_max() ==
+		    MDS_STRIPE_UNIT_MAX_DEFAULT);
+	ASSERT_EQ(ceiling_layoutget(fileid, dyn, &unit),
+		  NFS4ERR_LAYOUTUNAVAILABLE);
+	ASSERT_EQ(mds_coord_layout_scan_for_file(g_test_cat, fileid,
+						 &has_layout), MDS_OK);
+	ASSERT_EQ(has_layout, false);
+
+	/* Ceiling raised: region 0 is granted with the unit. */
+	compound_layout_set_stripe_unit_max(64ULL << 30);
+	ASSERT_EQ(ceiling_layoutget(fileid, dyn, &unit), NFS4_OK);
+	ASSERT_TRUE(unit == (64ULL << 30));
+	compound_layout_set_stripe_unit_max(MDS_STRIPE_UNIT_MAX_DEFAULT);
+
+	dyn_stripe_destroy(dyn);
 	close_test_db(db, path);
 }
 
@@ -5733,6 +6040,9 @@ int main(void)
 	RUN_TEST(test_putfh_invalid);
 	RUN_TEST(test_layoutget);
 	RUN_TEST(test_layoutget_maxcount_toosmall_revokes_layout_state);
+	RUN_TEST(test_layout_stripe_unit_ceiling);
+	RUN_TEST(test_layoutget_wide_unit_ceiling);
+	RUN_TEST(test_layoutget_dyn_wide_unit_whole_file);
 	RUN_TEST(test_layoutget_newfile_fastpath);
 	RUN_TEST(test_layoutget_ds_pending_without_proxy_unavailable);
 	RUN_TEST(test_layoutget_ds_pending_patched_ready_clears_pending);

@@ -18,7 +18,7 @@
 
 int lease_range_to_stripe_slices(uint64_t logical_offset,
                                  uint64_t logical_length,
-                                 uint32_t stripe_unit,
+                                 uint64_t stripe_unit,
                                  struct stripe_slice *out,
                                  uint32_t max_slices)
 {

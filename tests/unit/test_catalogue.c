@@ -1020,7 +1020,8 @@ static void test_catalogue_stripe_map_wide_round_trip(void)
 	struct mds_inode child;
 	struct mds_ds_map_entry *entries_in = NULL;
 	struct mds_ds_map_entry *entries_out = NULL;
-	uint32_t got_sc = 0, got_su = 0, got_mc = 0;
+	uint32_t got_sc = 0, got_mc = 0;
+	uint64_t got_su = 0;
 	char *path;
 	const uint32_t cases[] = {16, 128, 512, MDS_MAX_STRIPES};
 	const uint32_t case_count = sizeof(cases) / sizeof(cases[0]);
@@ -1058,7 +1059,9 @@ static void test_catalogue_stripe_map_wide_round_trip(void)
 			  MDS_OK);
 
 		entries_out = NULL;
-		got_sc = got_su = got_mc = 0;
+		got_sc = 0;
+		got_su = 0;
+		got_mc = 0;
 		ASSERT_EQ(mds_cat_stripe_map_get(cat, child.fileid,
 						 &got_sc, &got_su, &got_mc,
 						 &entries_out),
@@ -1629,9 +1632,10 @@ static void test_catalogue_memdb_identity_and_capabilities(void)
 	struct mds_inode out;
 	struct mds_ds_map_entry entry;
 	struct mds_ds_map_entry *entries;
-	uint32_t sc = 1, su = 1, mc = 1;
+	uint32_t sc = 1, mc = 1;
+	uint64_t su = 1;
 	bool layout_ok = true;
-	uint32_t pop_unit = 1;
+	uint64_t pop_unit = 1;
 	char *path;
 
 	cat = open_test_cat(&path);

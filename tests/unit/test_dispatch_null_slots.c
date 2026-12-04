@@ -94,7 +94,7 @@ static int xattr_cb(const char *name, size_t name_len, void *arg)
 }
 
 static int stripe_scan_cb(uint64_t fileid, uint32_t stripe_count,
-                          uint32_t stripe_unit, uint32_t mirror_count,
+                          uint64_t stripe_unit, uint32_t mirror_count,
                           const struct mds_ds_map_entry *entries, void *ctx)
 {
     (void)fileid;
@@ -174,7 +174,7 @@ static void test_stripe_map_nosupport(void)
     struct mds_ds_map_entry entry;
     struct mds_ds_map_entry *entries = NULL;
     uint32_t sc = 0;
-    uint32_t su = 0;
+    uint64_t su = 0;
     uint32_t mc = 0;
 
     memset(&entry, 0, sizeof(entry));
@@ -389,7 +389,7 @@ static void test_ns_composites_nosupport(void)
     struct timespec now = {1, 0};
     bool layout_ok = true;
     bool gc_folded = true;
-    uint32_t pop_su = 1;
+    uint64_t pop_su = 1;
 
     memset(&child, 0, sizeof(child));
     memset(&out, 0, sizeof(out));

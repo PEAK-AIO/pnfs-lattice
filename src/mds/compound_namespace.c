@@ -1702,7 +1702,7 @@ static void enqueue_gc_for_final_unlink(struct compound_data *cd,
 {
 	struct mds_ds_map_entry *entries = entries_prefetch;
 	uint32_t stripe_count = stripe_count_prefetch;
-	uint32_t stripe_unit = 0;
+	uint64_t stripe_unit = 0;
 	uint32_t mirror_count = mirror_count_prefetch;
 	enum mds_status st;
 	bool entries_owned = false;
@@ -1849,7 +1849,7 @@ struct op_remove_state {
 	uint64_t fileid;           /* child fileid, 0 when unresolved */
 	struct mds_ds_map_entry *sm_entries; /* stripe snapshot (owned) */
 	uint32_t sm_sc;
-	uint32_t sm_su;
+	uint64_t sm_su;
 	uint32_t sm_mc;
 	bool gc_folded;
 	/* Dynamic striping: the grown regions' objects, snapshotted

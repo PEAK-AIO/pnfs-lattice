@@ -173,7 +173,7 @@ struct memdb_stripe {
     bool     used;
     uint64_t fileid;
     uint32_t stripe_count;
-    uint32_t stripe_unit;
+    uint64_t stripe_unit;
     uint32_t mirror_count;
     struct mds_ds_map_entry *entries;  /* heap, stripe_count * mirror_count */
 };
@@ -957,7 +957,7 @@ static enum mds_status mem_ns_create(struct mds_catalogue *cat,
 static enum mds_status mem_ns_create_wide(struct mds_catalogue *cat,
     uint64_t parent_fileid, const char *name,
     const struct mds_inode *child,
-    uint32_t stripe_count, uint32_t stripe_unit, uint32_t mirror_count,
+    uint32_t stripe_count, uint64_t stripe_unit, uint32_t mirror_count,
     const struct mds_ds_map_entry *entries, bool *safe_to_discard)
 {
     struct memdb *m;
@@ -2363,7 +2363,7 @@ static enum mds_status mem_xattr_exists(struct mds_catalogue *cat,
  * ----------------------------------------------------------------------- */
 
 static enum mds_status mem_stripe_map_get(struct mds_catalogue *cat,
-    uint64_t fileid, uint32_t *sc, uint32_t *su, uint32_t *mc,
+    uint64_t fileid, uint32_t *sc, uint64_t *su, uint32_t *mc,
     struct mds_ds_map_entry **entries)
 {
     struct memdb *m = memdb_of(cat);
@@ -2405,7 +2405,7 @@ static enum mds_status mem_stripe_map_get(struct mds_catalogue *cat,
 
 static enum mds_status mem_stripe_map_put(struct mds_catalogue *cat,
     struct mds_cat_txn *txn, uint64_t fileid,
-    uint32_t sc, uint32_t su, uint32_t mc,
+    uint32_t sc, uint64_t su, uint32_t mc,
     const struct mds_ds_map_entry *entries)
 {
     struct memdb *m = memdb_of(cat);
@@ -2481,7 +2481,7 @@ static enum mds_status mem_stripe_map_scan(struct mds_catalogue *cat,
         struct mds_ds_map_entry *copy = NULL;
         uint64_t fileid = 0;
         uint32_t sc = 0;
-        uint32_t su = 0;
+        uint64_t su = 0;
         uint32_t mc = 0;
         uint64_t total = 0;
         bool have = false;

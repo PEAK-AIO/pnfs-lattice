@@ -231,7 +231,8 @@ static void test_moves_file(void)
     VERIFY(info.files_moved >= 1);
 
     /* Verify: stripe map now has DS3 replacing DS1. */
-    uint32_t sc, su, mc;
+    uint32_t sc, mc;
+    uint64_t su;
     struct mds_ds_map_entry *new_ent = NULL;
     VERIFY(mds_cat_stripe_map_get(db, 100, &sc, &su, &mc, &new_ent) == MDS_OK);
     VERIFY(sc == 1 && mc == 2);
@@ -309,7 +310,8 @@ static void test_skips_active_layout(void)
     VERIFY(info.skipped_active_layout >= 1);
 
     /* Stripe map unchanged. */
-    uint32_t sc, su, mc;
+    uint32_t sc, mc;
+    uint64_t su;
     struct mds_ds_map_entry *got = NULL;
     VERIFY(mds_cat_stripe_map_get(db, 200, &sc, &su, &mc, &got) == MDS_OK);
     VERIFY(got[0].ds_id == 1);
@@ -650,7 +652,8 @@ static void test_rebalance_move_cq_op(void)
     VERIFY(commit_queue_submit(cq, &op) == MDS_OK);
 
     /* Verify stripe map updated. */
-    uint32_t sc, su, mc;
+    uint32_t sc, mc;
+    uint64_t su;
     struct mds_ds_map_entry *got = NULL;
     VERIFY(mds_cat_stripe_map_get(db, 500, &sc, &su, &mc, &got) == MDS_OK);
     VERIFY(sc == 1 && mc == 2);

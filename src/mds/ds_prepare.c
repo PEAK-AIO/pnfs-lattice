@@ -289,7 +289,7 @@ static void *worker_thread(void *arg)
 			struct mds_ds_map_entry *entries = NULL;
 			struct mds_inode inode;
 			uint32_t stripe_count = 0;
-			uint32_t stripe_unit = 0;
+			uint64_t stripe_unit = 0;
 			uint32_t mirror_count = 0;
 			uint32_t entry_count;
 			uint32_t target_idx;

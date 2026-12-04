@@ -165,12 +165,12 @@ static enum mds_status op_open_hpc_wide_create(
 		return MDS_ERR_NOSPC;
 	}
 
-	uint32_t stripe_unit = cd->cfg_stripe_unit;  /* 0 -> helper default */
+	uint64_t stripe_unit = cd->cfg_stripe_unit;  /* 0 -> helper default */
 	uint8_t  pref_xport  = cd->gpudirect_required ? DS_TRANSPORT_RDMA : 0;
 	uint32_t pref_caps   = cd->gpudirect_required ? DS_CAP_GPUDIRECT : 0;
 	if (a->layout_hint.present) {
 		uint32_t hinted_count = stripe_count;
-		uint32_t hinted_unit = stripe_unit;
+		uint64_t hinted_unit = stripe_unit;
 
 		if (hpc_hint_select_geometry(&a->layout_hint.hpc,
 					     online_ds_count,
@@ -490,7 +490,7 @@ enum nfs4_status op_open(struct compound_data *cd,
 			 * per CREATE even when nothing consumed it.
 			 */
 			struct mds_ds_map_entry pre_entry;
-			uint32_t pre_pop_stripe_unit = 0;
+			uint64_t pre_pop_stripe_unit = 0;
 			memset(&pre_entry, 0, sizeof(pre_entry));
 
 			/* Create the file. */
@@ -1833,7 +1833,7 @@ promote_inline_to_ds(struct compound_data *cd, struct mds_inode *inode)
 	uint32_t ds_count = 0;
 	uint32_t stripe_count = 1;
 	uint32_t mirror_count = 1;
-	uint32_t stripe_unit = 65536;
+	uint64_t stripe_unit = 65536;
 	enum mds_status st;
 	enum nfs4_status nst = NFS4ERR_IO;
 
@@ -2133,7 +2133,8 @@ enum nfs4_status op_read(struct compound_data *cd,
 		    cd->proxy != NULL) {
 			{
 				struct mds_ds_map_entry *sm = NULL;
-				uint32_t sm_sc = 0, sm_su = 0, sm_mc = 0;
+				uint32_t sm_sc = 0, sm_mc = 0;
+				uint64_t sm_su = 0;
 				enum mds_status dsst;
 
 				/* NB: every out-param must be non-NULL --
@@ -2317,7 +2318,8 @@ enum nfs4_status op_write(struct compound_data *cd,
 			/* Lazy DS file creation. */
 			{
 				struct mds_ds_map_entry *sm = NULL;
-				uint32_t sm_sc = 0, sm_su = 0, sm_mc = 0;
+				uint32_t sm_sc = 0, sm_mc = 0;
+				uint64_t sm_su = 0;
 				enum mds_status dsst;
 
 				/* NB: every out-param must be non-NULL --

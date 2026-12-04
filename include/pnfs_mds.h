@@ -87,6 +87,20 @@ _Static_assert(0, "pnfs-mds requires GCC >= 11.1 -- see docs/architecture.md sec
  * and durable layout-state DS arrays are heap-backed and bounded by
  * MDS_MAX_STRIPES * MDS_MAX_MIRRORS. */
 #define MDS_MAX_STRIPES     1024
+/* Stripe unit.  The flex-files wire format carries 64 bits
+ * (ffl_stripe_unit) and every file offset is 64-bit, so the unit is a
+ * uint64_t from the configuration down to the data-server object
+ * (fixed-width maps, the dynamic striping geometry word and DSR1 record,
+ * LAYOUTGET, proxy I/O).  stripe_unit_max_bytes caps what a head hands
+ * out in a layout of more than one stripe: its default is 2 GiB, above
+ * which a Linux client without the 64-bit flex-files fix (mainline
+ * 0cc1191538b1) divides by the low 32 bits of the unit, and its ceiling
+ * is the build limit below.  Formats that stay 32-bit (the inline
+ * single-stripe inode entry, the pre-creation pool, FDB/DAOS values,
+ * migration, the catalogue image, the files layout) refuse a wider unit
+ * instead of truncating it. */
+#define MDS_STRIPE_UNIT_MAX_DEFAULT (1ULL << 31)
+#define MDS_STRIPE_UNIT_MAX_LIMIT   (1ULL << 40)
 #define MDS_MAX_PATH        4096
 #define MDS_MAX_NAME        255
 #define MDS_NFS_FH_MAX      128
@@ -476,7 +490,7 @@ struct mds_inode {
 
     /* Stripe/mirror layout (regular files only) */
     uint32_t            stripe_count;
-    uint32_t            stripe_unit;
+    uint64_t            stripe_unit;
     uint32_t            mirror_count;
     struct mds_ds_map_entry *ds_map;   /* [stripe_count * mirror_count] */
 
@@ -899,7 +913,15 @@ struct mds_config {
      * live on SESSION_FORE_SLOTS_CEILING in session.h. */
     uint32_t            session_fore_slots;
     uint32_t            ds_heartbeat_ms;
-    uint32_t            stripe_unit_bytes;
+    /* Stripe unit of new fixed-width files (eager and HPC-Shared), in
+     * bytes: 1..stripe_unit_max_bytes, a power of two above 2 GiB.
+     * INI key stripe_unit_bytes (alias stripe_unit).  Default 65536. */
+    uint64_t            stripe_unit_bytes;
+    /* The largest stripe unit this head hands out in a layout of more
+     * than one stripe (and the largest the keys above accept): a power
+     * of two in [MDS_STRIPE_UNIT_MAX_DEFAULT, MDS_STRIPE_UNIT_MAX_LIMIT].
+     * INI key stripe_unit_max_bytes.  Default 2 GiB. */
+    uint64_t            stripe_unit_max_bytes;
     bool                auto_widen_lease_on_4k;
     uint64_t            layout_grant_max_length_bytes;
     /* Phase 3: default stripe geometry for new files' layouts.
@@ -1137,7 +1159,7 @@ struct mds_config {
     struct {
         bool     enabled;
         uint64_t threshold_bytes;
-        uint32_t unit_bytes;
+        uint64_t unit_bytes;
         uint32_t sched_first_width;
         uint32_t sched_increment;
         uint32_t sched_max_width;

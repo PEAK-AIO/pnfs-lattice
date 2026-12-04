@@ -176,6 +176,19 @@ int rondb_shim_bench_create(void *handle, uint32_t n_ops,
  *  (schema_version, fileid counter, root inode, partition_map(0)). */
 int rondb_shim_bootstrap_metadata(void *handle, const char *schema);
 
+/** 1 when mds_stripe_maps carries the stripe_unit_hi column, 0 when the
+ *  column (or the table) is absent, -1 on error. */
+int rondb_shim_stripe_unit_hi_present(void *handle);
+
+/** Read the schema version row.  @return 0, or -1 on error. */
+int rondb_shim_schema_version_get(void *handle, uint64_t *version_out);
+
+/** Overwrite the schema version row with RONDB_SCHEMA_VERSION or
+ *  RONDB_SCHEMA_VERSION_WIDE_UNIT (any other value is refused).  Used
+ *  by the wide-stripe-unit guard (rondb_schema.h, v11) and its
+ *  rollback.  @return 0, or -1 on error. */
+int rondb_shim_schema_version_set(void *handle, uint64_t version);
+
 /** DDL: drop all 9 metadata tables. */
 int rondb_shim_cleanup_metadata(void *handle, const char *schema);
 
@@ -273,14 +286,14 @@ int rondb_shim_dirent_del(void *handle, uint64_t parent_fileid,
 /** Stage B stub: current implementation returns -1 until stripe CRUD lands.
  *  Intended shape: read stripe map header + entries for a fileid. */
 int rondb_shim_stripe_get(void *handle, uint64_t fileid,
-                          uint32_t *stripe_count, uint32_t *stripe_unit,
+                          uint32_t *stripe_count, uint64_t *stripe_unit,
                           uint32_t *mirror_count,
                           uint8_t *entries_buf, uint32_t entries_buflen,
                           uint32_t *entries_outlen);
 /** Stage B stub: current implementation returns -1 until stripe CRUD lands.
  *  Intended shape: write stripe map header + entries in one NDB txn. */
 int rondb_shim_stripe_put(void *handle, uint64_t fileid,
-                          uint32_t stripe_count, uint32_t stripe_unit,
+                          uint32_t stripe_count, uint64_t stripe_unit,
                           uint32_t mirror_count,
                           const uint8_t *entries_buf, uint32_t entries_len);
 /** Stage B stub: current implementation returns -1 until stripe CRUD lands.
@@ -292,7 +305,7 @@ int rondb_shim_stripe_del(void *handle, uint64_t fileid,
  *  per call.  Return 0 to continue, non-zero to stop. */
 typedef int (*rondb_stripe_map_scan_cb)(uint64_t fileid,
                                         uint32_t stripe_count,
-                                        uint32_t stripe_unit,
+                                        uint64_t stripe_unit,
                                         uint32_t mirror_count,
                                         const struct mds_ds_map_entry *entries,
                                         void *ctx);
@@ -329,7 +342,7 @@ int rondb_shim_ns_create_wide(
     const uint8_t *child_inode_buf,
     uint32_t child_ino_len,
     uint32_t stripe_count,
-    uint32_t stripe_unit,
+    uint64_t stripe_unit,
     uint32_t mirror_count,
     const uint8_t *stripe_buf,
     uint32_t stripe_len);
@@ -740,7 +753,7 @@ int rondb_shim_layout_state_union_put(void *handle,
  *  Returns 0 on success, 1 on stripe NOTFOUND, -1 on error. */
 int rondb_shim_stripe_get_and_layout_grant(
     void *handle, uint64_t fileid,
-    uint32_t *stripe_count, uint32_t *stripe_unit, uint32_t *mirror_count,
+    uint32_t *stripe_count, uint64_t *stripe_unit, uint32_t *mirror_count,
     uint8_t *entries_buf, uint32_t entries_buflen, uint32_t *entries_outlen,
     const uint8_t stateid_other[12],
     uint64_t clientid, uint32_t iomode, uint64_t offset, uint64_t length,
@@ -757,7 +770,7 @@ int rondb_shim_ns_create_with_layout(
     const uint8_t *child_inode_buf, uint32_t child_ino_len,
     int32_t parent_nlink_delta,
     const uint8_t *stripe_buf, uint32_t stripe_len, uint32_t stripe_count,
-    uint32_t stripe_unit, uint32_t mirror_count,
+    uint64_t stripe_unit, uint32_t mirror_count,
     uint64_t layout_clientid, uint32_t layout_iomode,
     uint64_t layout_offset, uint64_t layout_length,
     const uint8_t layout_stateid_other[12], uint32_t layout_seqid,
@@ -1106,6 +1119,18 @@ enum mds_status catalogue_rondb_ns_remove_known_gc(
  */
 enum mds_status mds_rondb_bootstrap(struct mds_catalogue *cat);
 enum mds_status mds_rondb_cleanup(struct mds_catalogue *cat);
+
+/**
+ * Undo the wide-stripe-unit guard (rondb_schema.h, v11) so that builds
+ * without the 64-bit stripe unit can be started against the cluster
+ * again.  Refuses with MDS_ERR_NOTEMPTY while any stripe-map header
+ * still carries a unit above 4 GiB - 1 (the count is logged); otherwise
+ * sets the schema version row back to RONDB_SCHEMA_VERSION.  A row that
+ * is not at the wide-unit version is left alone (MDS_OK).
+ *
+ * @return MDS_OK, MDS_ERR_NOTEMPTY, MDS_ERR_INVAL or MDS_ERR_IO.
+ */
+enum mds_status mds_rondb_wide_units_rollback(struct mds_catalogue *cat);
 
 /* -----------------------------------------------------------------------
  * Shared protocol state shim CRUD (shared-attr)

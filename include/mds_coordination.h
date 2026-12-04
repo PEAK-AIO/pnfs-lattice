@@ -154,7 +154,7 @@ enum mds_status mds_coord_layout_grant_union(struct mds_catalogue *cat,
  */
 enum mds_status mds_coord_layoutget_fused(
 	struct mds_catalogue *cat, uint64_t fileid,
-	uint32_t *stripe_count, uint32_t *stripe_unit,
+	uint32_t *stripe_count, uint64_t *stripe_unit,
 	uint32_t *mirror_count, struct mds_ds_map_entry **entries,
 	const struct nfs4_stateid *stateid,
 	uint64_t clientid, uint32_t iomode, uint64_t offset,

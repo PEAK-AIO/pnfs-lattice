@@ -46,13 +46,16 @@ static int failed;
 
 #define PASS() do { passed++; fprintf(stdout, "  PASS\n"); } while (0)
 
+/* The image's inode-upsert payload keeps a 4-byte stripe unit; like
+ * the production formats, a wider unit is refused, never truncated. */
 static uint32_t encode_test_inode_payload(const struct mds_inode *inode,
                                           uint8_t *buf, uint32_t cap)
 {
     uint32_t off = 0;
 
     if (inode == NULL || buf == NULL ||
-        cap < TEST_INODE_UPSERT_PAYLOAD_SIZE) {
+        cap < TEST_INODE_UPSERT_PAYLOAD_SIZE ||
+        inode->stripe_unit > (uint64_t)UINT32_MAX) {
         return 0;
     }
 
@@ -95,7 +98,7 @@ static uint32_t encode_test_inode_payload(const struct mds_inode *inode,
     off += 8;
     fdb_put_u32(buf + off, inode->stripe_count);
     off += 4;
-    fdb_put_u32(buf + off, inode->stripe_unit);
+    fdb_put_u32(buf + off, (uint32_t)inode->stripe_unit); /* checked above */
     off += 4;
     fdb_put_u32(buf + off, inode->mirror_count);
     off += 4;

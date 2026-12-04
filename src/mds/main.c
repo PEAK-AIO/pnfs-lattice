@@ -1954,6 +1954,23 @@ int main(int argc, char *argv[])
 		rpc_cfg.auto_widen_lease_on_4k = cfg.auto_widen_lease_on_4k;
 		compound_layout_set_grant_max_length(
 			cfg.layout_grant_max_length_bytes);
+		/* Stripe-unit ceiling for LAYOUTGET (stripe_unit_max_bytes).
+		 * Above the default every client that can mount this head
+		 * must carry the 64-bit flex-files stripe-unit fix; say so
+		 * at start-up where an operator looks first. */
+		compound_layout_set_stripe_unit_max(cfg.stripe_unit_max_bytes);
+		if (compound_layout_stripe_unit_max() >
+		    MDS_STRIPE_UNIT_MAX_DEFAULT) {
+			MDS_LOG_WARN(LOG_COMP_MDS,
+				"stripe_unit_max_bytes=%llu is above the "
+				"default %llu: layouts with units up to this "
+				"size are handed out, which only clients with "
+				"the 64-bit flex-files stripe-unit fix address "
+				"correctly",
+				(unsigned long long)
+					compound_layout_stripe_unit_max(),
+				(unsigned long long)MDS_STRIPE_UNIT_MAX_DEFAULT);
+		}
 		rpc_cfg.placement_policy = cfg.placement_policy;
 		rpc_cfg.placement_policy_enabled = cfg.placement_policy_enabled;
 		rpc_cfg.default_stripe_count = cfg.default_stripe_count;

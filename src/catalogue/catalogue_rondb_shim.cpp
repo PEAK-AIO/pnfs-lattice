@@ -1691,7 +1691,11 @@ static void rondb_set_inode_inline_stripe(NdbOperation *op,
     uint32_t fhl = ino->inline_fh_len;
     if (fhl > MDS_NFS_FH_MAX) { fhl = MDS_NFS_FH_MAX; }
     op->setValue(RONDB_INO_COL_DS_ID, ino->inline_ds_id);
-    op->setValue(RONDB_INO_COL_STRIPE_UNIT, ino->stripe_unit);
+    /* The inline entry's unit column is 32-bit; the create path pins
+     * an inline single-stripe file to 65536 (rondb_inode_try_inline_
+     * stripe) and rondb_inode_serialize() refuses a wider value, so
+     * the value always fits here. */
+    op->setValue(RONDB_INO_COL_STRIPE_UNIT, (Uint32)ino->stripe_unit);
     op->setValue(RONDB_INO_COL_NFS_FH_LEN, fhl);
     /* Encode nfs_fh as VARBINARY(128): 1-byte length prefix + data. */
     {
@@ -2476,7 +2480,74 @@ static int rondb_define_stripe_maps_table(NdbDictionary::Dictionary *dict)
     rondb_add_unsigned(tbl, RONDB_SM_COL_STRIPE_CNT);
     rondb_add_unsigned(tbl, RONDB_SM_COL_STRIPE_UNIT);
     rondb_add_unsigned(tbl, RONDB_SM_COL_MIRROR_CNT);
+    /* High word of the 64-bit stripe unit; nullable/dynamic so the
+     * same definition lands on an existing table via online ALTER
+     * (rondb_shim_bootstrap_metadata). */
+    rondb_add_unsigned_dyn(tbl, RONDB_SM_COL_STRIPE_UNIT_HI);
     return rondb_create_table_if_not_exists(dict, tbl);
+}
+
+/* -----------------------------------------------------------------------
+ * The 64-bit stripe unit of a stripe-map header: low word in
+ * stripe_unit (Unsigned, not null), high word in stripe_unit_hi
+ * (nullable, dynamic; absent on a table bootstrapped before the column
+ * existed).  Readers ask for the high word only when the column exists
+ * and treat NULL as 0; writers set it on every header write (0
+ * included -- writeTuple leaves a column it does not set unchanged) and
+ * refuse a unit of 4 GiB or more when the column is missing.
+ * ----------------------------------------------------------------------- */
+
+/* getValue of the high word, or nullptr when the column does not exist. */
+static NdbRecAttr *rondb_sm_get_unit_hi(NdbOperation *op,
+                                        const NdbDictionary::Table *tbl)
+{
+    if (tbl->getColumn(RONDB_SM_COL_STRIPE_UNIT_HI) == nullptr) {
+        return nullptr;
+    }
+    return op->getValue(RONDB_SM_COL_STRIPE_UNIT_HI, nullptr);
+}
+
+/* The unit from the two words read back.  -1 when both are 0: a
+ * header that never carried a unit is corrupt, not a default. */
+static int rondb_sm_read_unit(const NdbRecAttr *a_lo, const NdbRecAttr *a_hi,
+                              uint64_t *unit_out)
+{
+    uint64_t unit = (uint64_t)a_lo->u_32_value();
+
+    if (a_hi != nullptr && !a_hi->isNULL()) {
+        unit |= (uint64_t)a_hi->u_32_value() << 32;
+    }
+    if (unit == 0U) {
+        return -1;
+    }
+    *unit_out = unit;
+    return 0;
+}
+
+/* Set both words on a header write.  -1 when the high word is needed
+ * and the table has no column for it (a pre-column cluster must not
+ * store a truncated unit). */
+static int rondb_sm_set_unit(NdbOperation *op, const NdbDictionary::Table *tbl,
+                             uint64_t unit)
+{
+    const Uint32 lo = (Uint32)(unit & 0xFFFFFFFFULL);
+    const Uint32 hi = (Uint32)(unit >> 32);
+
+    if (tbl->getColumn(RONDB_SM_COL_STRIPE_UNIT_HI) == nullptr) {
+        if (hi != 0U) {
+            std::fprintf(stderr,
+                "ERROR: stripe unit %llu needs the %s column of %s, which "
+                "this cluster does not have yet\n",
+                (unsigned long long)unit, RONDB_SM_COL_STRIPE_UNIT_HI,
+                RONDB_TBL_STRIPE_MAPS);
+            return -1;
+        }
+        op->setValue(RONDB_SM_COL_STRIPE_UNIT, lo);
+        return 0;
+    }
+    op->setValue(RONDB_SM_COL_STRIPE_UNIT, lo);
+    op->setValue(RONDB_SM_COL_STRIPE_UNIT_HI, hi);
+    return 0;
 }
 
 static int rondb_define_stripe_entries_table(NdbDictionary::Dictionary *dict)
@@ -3397,6 +3468,83 @@ static int rondb_define_session_by_client_table(NdbDictionary::Dictionary *dict)
 static int rondb_define_clients_table(NdbDictionary::Dictionary *dict);
 static int rondb_define_drc_slots_table(NdbDictionary::Dictionary *dict);
 
+/* Overwrite the schema version row (the row exists: seeded at bootstrap). */
+static int rondb_write_schema_version(rondb_shim_handle *state,
+                                      uint64_t version)
+{
+    NdbDictionary::Dictionary *dict = rondb_get_dictionary(state);
+    const NdbDictionary::Table *meta_tbl;
+    NdbTransaction *utx;
+    NdbOperation *uop;
+    NdbError err;
+    char kbuf[64];
+
+    if (dict == nullptr) { return -1; }
+    meta_tbl = dict->getTable(RONDB_TBL_META);
+    if (meta_tbl == nullptr) { return -1; }
+    utx = rondb_get_ndb(state)->startTransaction();
+    if (utx == nullptr) {
+        return rondb_report_error(rondb_get_ndb(state)->getNdbError(),
+                                  "schema_version startTx");
+    }
+    uop = utx->getNdbOperation(meta_tbl);
+    if (uop == nullptr) {
+        err = utx->getNdbError();
+        rondb_get_ndb(state)->closeTransaction(utx);
+        return rondb_report_error(err, "schema_version getOp");
+    }
+    std::memset(kbuf, ' ', sizeof(kbuf));
+    std::strncpy(kbuf, RONDB_META_KEY_SCHEMA, sizeof(kbuf) - 1);
+    uop->updateTuple();
+    uop->equal(RONDB_META_COL_KEY, kbuf);
+    if (rondb_set_value_u64(uop, RONDB_META_COL_VAL, version) != 0) {
+        rondb_get_ndb(state)->closeTransaction(utx);
+        return -1;
+    }
+    if (utx->execute(NdbTransaction::Commit) == -1) {
+        err = utx->getNdbError();
+        rondb_get_ndb(state)->closeTransaction(utx);
+        return rondb_report_error(err, "schema_version commit");
+    }
+    rondb_get_ndb(state)->closeTransaction(utx);
+    return 0;
+}
+
+int rondb_shim_stripe_unit_hi_present(void *handle)
+{
+    rondb_shim_handle *state = rondb_checked_handle(handle, nullptr);
+    NdbDictionary::Dictionary *dict;
+    const NdbDictionary::Table *tbl;
+
+    if (state == nullptr) { return -1; }
+    dict = rondb_get_dictionary(state);
+    if (dict == nullptr) { return -1; }
+    tbl = dict->getTable(RONDB_TBL_STRIPE_MAPS);
+    if (tbl == nullptr) { return 0; }
+    return tbl->getColumn(RONDB_SM_COL_STRIPE_UNIT_HI) != nullptr ? 1 : 0;
+}
+
+int rondb_shim_schema_version_get(void *handle, uint64_t *version_out)
+{
+    rondb_shim_handle *state = rondb_checked_handle(handle, nullptr);
+
+    if (state == nullptr || version_out == nullptr) { return -1; }
+    return rondb_read_meta_u64(state, RONDB_META_KEY_SCHEMA, version_out);
+}
+
+int rondb_shim_schema_version_set(void *handle, uint64_t version)
+{
+    rondb_shim_handle *state = rondb_checked_handle(handle, nullptr);
+
+    /* Only the two versions this build knows how to live with. */
+    if (state == nullptr ||
+        (version != RONDB_SCHEMA_VERSION &&
+         version != RONDB_SCHEMA_VERSION_WIDE_UNIT)) {
+        return -1;
+    }
+    return rondb_write_schema_version(state, version);
+}
+
 int rondb_shim_bootstrap_metadata(void *handle, const char *schema)
 {
     rondb_shim_handle *state = rondb_checked_handle(handle, schema);
@@ -3485,6 +3633,33 @@ int rondb_shim_bootstrap_metadata(void *handle, const char *schema)
      */
     (void)rondb_alter_add_unsigned_col(dict, RONDB_TBL_GC_QUEUE,
             RONDB_GC_COL_SWEEP_HINT);
+    /*
+     * mds_stripe_maps stripe_unit_hi (the high word of the 64-bit
+     * stripe unit): the same idempotent + unconditional pattern.
+     * Non-fatal on failure: every header write guards on getColumn()
+     * and refuses a unit of 4 GiB or more while the column is absent;
+     * every unit below that is stored and read exactly as before.
+     */
+    if (rondb_alter_add_unsigned_col(dict, RONDB_TBL_STRIPE_MAPS,
+            RONDB_SM_COL_STRIPE_UNIT_HI) != 0) {
+        /* NDB adds a column online only to a table that has a
+         * variable-size part; mds_stripe_maps created before this
+         * column is all fixed-size attributes (error 741).  The
+         * operator adds the column with a copying ALTER through a
+         * MySQL server attached to the cluster, or recreates the
+         * table (export, drop, bootstrap, import) with the heads
+         * stopped.  Until then units below 4 GiB work as before and
+         * a head with stripe_unit_max_bytes above 2 GiB refuses to
+         * start (catalogue_rondb.c). */
+        std::fprintf(stderr,
+                     "WARN: %s.%s could not be added online; units of "
+                     "4 GiB or more are refused on this cluster until the "
+                     "column exists (copying ALTER through a MySQL server: "
+                     "ALTER TABLE %s ADD COLUMN %s INT UNSIGNED NULL "
+                     "COLUMN_FORMAT DYNAMIC, ALGORITHM=COPY)\n",
+                     RONDB_TBL_STRIPE_MAPS, RONDB_SM_COL_STRIPE_UNIT_HI,
+                     RONDB_TBL_STRIPE_MAPS, RONDB_SM_COL_STRIPE_UNIT_HI);
+    }
     if (schema_version < RONDB_SCHEMA_VERSION) {
         /* Upgrade: bump schema version to current. */
         std::fprintf(stderr,
@@ -3537,29 +3712,20 @@ int rondb_shim_bootstrap_metadata(void *handle, const char *schema)
                 return -1;
             }
         }
-        /* Force-update the schema version row. */
-        {
-            NdbDictionary::Dictionary *upd_dict = rondb_get_dictionary(state);
-            const NdbDictionary::Table *meta_tbl =
-                (upd_dict != nullptr) ? upd_dict->getTable(RONDB_TBL_META) : nullptr;
-            if (meta_tbl != nullptr) {
-                NdbTransaction *utx = rondb_get_ndb(state)->startTransaction();
-                if (utx != nullptr) {
-                    NdbOperation *uop = utx->getNdbOperation(meta_tbl);
-                    if (uop != nullptr) {
-                        char kbuf[64];
-                        std::memset(kbuf, ' ', sizeof(kbuf));
-                        std::strncpy(kbuf, RONDB_META_KEY_SCHEMA, sizeof(kbuf) - 1);
-                        uop->updateTuple();
-                        uop->equal(RONDB_META_COL_KEY, kbuf);
-                        (void)rondb_set_value_u64(uop, RONDB_META_COL_VAL,
-                                                  RONDB_SCHEMA_VERSION);
-                        (void)utx->execute(NdbTransaction::Commit);
-                    }
-                    rondb_get_ndb(state)->closeTransaction(utx);
-                }
-            }
-        }
+        /* Force-update the schema version row (best effort, as before:
+         * the upgrade steps above are idempotent and run again on the
+         * next start if the row did not advance). */
+        (void)rondb_write_schema_version(state, RONDB_SCHEMA_VERSION);
+    } else if (schema_version == RONDB_SCHEMA_VERSION_WIDE_UNIT) {
+        /* A head with a raised stripe_unit_max_bytes marked the cluster
+         * (rondb_schema.h, v11): stripe units above 4 GiB - 1 may be
+         * stored here.  This build reads them; a build without the
+         * 64-bit stripe unit refuses to start below. */
+        std::fprintf(stderr,
+                     "INFO: RonDB schema version %llu: wide stripe units "
+                     "may be stored on this cluster; builds without the "
+                     "64-bit stripe unit must not be started against it\n",
+                     (unsigned long long)schema_version);
     } else if (schema_version > RONDB_SCHEMA_VERSION) {
         std::fprintf(stderr,
                      "ERROR: RonDB schema version %llu > expected %u; "
@@ -6117,7 +6283,7 @@ int rondb_shim_ns_nlink_adjust(void *handle, uint64_t fileid, int32_t delta)
  * ----------------------------------------------------------------------- */
 
 int rondb_shim_stripe_get(void *handle, uint64_t fileid,
-                          uint32_t *stripe_count, uint32_t *stripe_unit,
+                          uint32_t *stripe_count, uint64_t *stripe_unit,
                           uint32_t *mirror_count,
                           uint8_t *entries_buf, uint32_t entries_buflen,
                           uint32_t *entries_outlen)
@@ -6127,7 +6293,7 @@ int rondb_shim_stripe_get(void *handle, uint64_t fileid,
     const NdbDictionary::Table *hdr_tbl, *ent_tbl;
     NdbTransaction *tx;
     NdbOperation *hdr_op;
-    NdbRecAttr *a_sc, *a_su, *a_mc;
+    NdbRecAttr *a_sc, *a_su, *a_su_hi, *a_mc;
     NdbError err;
     uint32_t sc_val, n_entries;
     uint32_t required_buf;
@@ -6166,6 +6332,7 @@ int rondb_shim_stripe_get(void *handle, uint64_t fileid,
     (void)rondb_equal_u64(hdr_op, RONDB_SM_COL_FILEID, fileid);
     a_sc = hdr_op->getValue(RONDB_SM_COL_STRIPE_CNT, nullptr);
     a_su = hdr_op->getValue(RONDB_SM_COL_STRIPE_UNIT, nullptr);
+    a_su_hi = rondb_sm_get_unit_hi(hdr_op, hdr_tbl);
     a_mc = hdr_op->getValue(RONDB_SM_COL_MIRROR_CNT, nullptr);
 
     if (tx->execute(NdbTransaction::NoCommit) == -1) {
@@ -6187,7 +6354,13 @@ int rondb_shim_stripe_get(void *handle, uint64_t fileid,
 
     sc_val = a_sc->u_32_value();
     *stripe_count = sc_val;
-    *stripe_unit  = a_su->u_32_value();
+    if (rondb_sm_read_unit(a_su, a_su_hi, stripe_unit) != 0) {
+        std::fprintf(stderr,
+            "ERROR: stripe map of fileid %llu carries a zero stripe unit; "
+            "refusing the corrupt header\n", (unsigned long long)fileid);
+        rondb_get_ndb(state)->closeTransaction(tx);
+        return -1;
+    }
     *mirror_count = a_mc->u_32_value();
 
     if (sc_val == 0) {
@@ -6297,7 +6470,7 @@ int rondb_shim_stripe_get(void *handle, uint64_t fileid,
 }
 
 int rondb_shim_stripe_put(void *handle, uint64_t fileid,
-                          uint32_t stripe_count, uint32_t stripe_unit,
+                          uint32_t stripe_count, uint64_t stripe_unit,
                           uint32_t mirror_count,
                           const uint8_t *entries_buf, uint32_t entries_len)
 {
@@ -6339,7 +6512,10 @@ int rondb_shim_stripe_put(void *handle, uint64_t fileid,
     op->writeTuple();
     (void)rondb_equal_u64(op, RONDB_SM_COL_FILEID, fileid);
     op->setValue(RONDB_SM_COL_STRIPE_CNT, stripe_count);
-    op->setValue(RONDB_SM_COL_STRIPE_UNIT, stripe_unit);
+    if (rondb_sm_set_unit(op, hdr_tbl, stripe_unit) != 0) {
+        rondb_get_ndb(state)->closeTransaction(tx);
+        return -1;
+    }
     op->setValue(RONDB_SM_COL_MIRROR_CNT, mirror_count);
 
     /* 2. Insert entry rows. */
@@ -6602,7 +6778,7 @@ int rondb_shim_stripe_del(void *handle, uint64_t fileid,
 
 int rondb_shim_stripe_get_and_layout_grant(
     void *handle, uint64_t fileid,
-    uint32_t *stripe_count, uint32_t *stripe_unit, uint32_t *mirror_count,
+    uint32_t *stripe_count, uint64_t *stripe_unit, uint32_t *mirror_count,
     uint8_t *entries_buf, uint32_t entries_buflen, uint32_t *entries_outlen,
     const uint8_t stateid_other[12],
     uint64_t clientid, uint32_t iomode, uint64_t offset, uint64_t length,
@@ -6614,7 +6790,7 @@ int rondb_shim_stripe_get_and_layout_grant(
     const NdbDictionary::Table *ls_tbl, *lbc_tbl, *lbf_tbl;
     NdbTransaction *tx;
     NdbOperation *hdr_op, *op;
-    NdbRecAttr *a_sc, *a_su, *a_mc;
+    NdbRecAttr *a_sc, *a_su, *a_su_hi, *a_mc;
     NdbError err;
     uint32_t sc_val, n_entries;
     uint8_t sid_enc[14];
@@ -6677,6 +6853,7 @@ int rondb_shim_stripe_get_and_layout_grant(
     (void)rondb_equal_u64(hdr_op, RONDB_SM_COL_FILEID, fileid);
     a_sc = hdr_op->getValue(RONDB_SM_COL_STRIPE_CNT, nullptr);
     a_su = hdr_op->getValue(RONDB_SM_COL_STRIPE_UNIT, nullptr);
+    a_su_hi = rondb_sm_get_unit_hi(hdr_op, hdr_tbl);
     a_mc = hdr_op->getValue(RONDB_SM_COL_MIRROR_CNT, nullptr);
 
     if (tx->execute(NdbTransaction::NoCommit) == -1) {
@@ -6698,7 +6875,13 @@ int rondb_shim_stripe_get_and_layout_grant(
 
     sc_val = a_sc->u_32_value();
     *stripe_count = sc_val;
-    *stripe_unit  = a_su->u_32_value();
+    if (rondb_sm_read_unit(a_su, a_su_hi, stripe_unit) != 0) {
+        std::fprintf(stderr,
+            "ERROR: stripe map of fileid %llu carries a zero stripe unit; "
+            "refusing the corrupt header\n", (unsigned long long)fileid);
+        rondb_get_ndb(state)->closeTransaction(tx);
+        return -1;
+    }
     *mirror_count = a_mc->u_32_value();
 
     if (sc_val == 0) {
@@ -8084,7 +8267,7 @@ int rondb_shim_ns_create_with_layout(
     const uint8_t *child_inode_buf, uint32_t child_ino_len,
     int32_t parent_nlink_delta,
     const uint8_t *stripe_buf, uint32_t stripe_len, uint32_t stripe_count,
-    uint32_t stripe_unit, uint32_t mirror_count,
+    uint64_t stripe_unit, uint32_t mirror_count,
     uint64_t layout_clientid, uint32_t layout_iomode,
     uint64_t layout_offset, uint64_t layout_length,
     const uint8_t layout_stateid_other[12], uint32_t layout_seqid,
@@ -8258,8 +8441,13 @@ int rondb_shim_ns_create_with_layout(
                                      child_ino.fileid);
                 op_sm->setValue(RONDB_SM_COL_STRIPE_CNT,
                                 (Uint32)stripe_count);
-                op_sm->setValue(RONDB_SM_COL_STRIPE_UNIT,
-                                (Uint32)stripe_unit);
+                if (rondb_sm_set_unit(op_sm, sm_tbl, stripe_unit) != 0) {
+                    ndb->closeTransaction(tx);
+                    if (use_async) {
+                        rondb_async_unlock(state, async_idx);
+                    }
+                    return -1;
+                }
                 op_sm->setValue(RONDB_SM_COL_MIRROR_CNT,
                                 (Uint32)mirror_count);
                 track(op_sm, "stripe_map");
@@ -8496,7 +8684,7 @@ int rondb_shim_ns_create_wide(
     const uint8_t *child_inode_buf,
     uint32_t child_ino_len,
     uint32_t stripe_count,
-    uint32_t stripe_unit,
+    uint64_t stripe_unit,
     uint32_t mirror_count,
     const uint8_t *stripe_buf,
     uint32_t stripe_len)
@@ -14883,13 +15071,13 @@ int rondb_shim_stripe_map_scan(void *handle,
     struct scan_header {
         uint64_t fileid;
         uint32_t stripe_count;
-        uint32_t stripe_unit;
+        uint64_t stripe_unit;
         uint32_t mirror_count;
     };
     std::vector<scan_header> headers;
 
     {
-        NdbRecAttr *a_fid, *a_sc, *a_su, *a_mc;
+        NdbRecAttr *a_fid, *a_sc, *a_su, *a_su_hi, *a_mc;
 
         tx = rondb_get_ndb(state)->startTransaction();
         if (tx == nullptr) {
@@ -14910,6 +15098,7 @@ int rondb_shim_stripe_map_scan(void *handle,
         a_fid = scan->getValue(RONDB_SM_COL_FILEID, nullptr);
         a_sc  = scan->getValue(RONDB_SM_COL_STRIPE_CNT, nullptr);
         a_su  = scan->getValue(RONDB_SM_COL_STRIPE_UNIT, nullptr);
+        a_su_hi = rondb_sm_get_unit_hi(scan, hdr_tbl);
         a_mc  = scan->getValue(RONDB_SM_COL_MIRROR_CNT, nullptr);
         if (a_fid == nullptr || a_sc == nullptr ||
             a_su == nullptr || a_mc == nullptr) {
@@ -14925,7 +15114,15 @@ int rondb_shim_stripe_map_scan(void *handle,
             scan_header h;
             h.fileid       = a_fid->u_64_value();
             h.stripe_count = a_sc->u_32_value();
-            h.stripe_unit  = a_su->u_32_value();
+            if (rondb_sm_read_unit(a_su, a_su_hi, &h.stripe_unit) != 0) {
+                /* A corrupt header is reported and left out, as a
+                 * header without entries is. */
+                std::fprintf(stderr,
+                    "ERROR: stripe map of fileid %llu carries a zero "
+                    "stripe unit; skipped by the scan\n",
+                    (unsigned long long)h.fileid);
+                continue;
+            }
             h.mirror_count = a_mc->u_32_value();
             headers.push_back(h);
         }

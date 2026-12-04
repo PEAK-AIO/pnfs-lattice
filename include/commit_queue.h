@@ -198,7 +198,7 @@ struct commit_op_layout_put {
 	/* Stripe-map creation (set create_stripe_map=true to enable). */
 	bool                              create_stripe_map;
 	uint32_t                          stripe_count;
-	uint32_t                          stripe_unit;
+	uint64_t                          stripe_unit;
 	uint32_t                          mirror_count;
 	const struct mds_ds_map_entry    *stripe_entries; /**< Borrowed; valid during submit. */
 };
@@ -216,7 +216,7 @@ struct commit_op_layout_del {
 struct commit_op_stripe_map_put {
 	uint64_t                          fileid;
 	uint32_t                          stripe_count;
-	uint32_t                          stripe_unit;
+	uint64_t                          stripe_unit;
 	uint32_t                          mirror_count;
 	const struct mds_ds_map_entry    *entries; /**< Borrowed; valid during submit. */
 };
@@ -225,7 +225,7 @@ struct commit_op_stripe_map_put {
 struct commit_op_rebalance_move {
 	uint64_t                          fileid;
 	uint32_t                          stripe_count;
-	uint32_t                          stripe_unit;
+	uint64_t                          stripe_unit;
 	uint32_t                          mirror_count;
 	const struct mds_ds_map_entry    *entries; /**< New stripe map (borrowed). */
 	uint64_t                          gc_fileid;

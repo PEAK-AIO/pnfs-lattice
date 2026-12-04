@@ -105,7 +105,7 @@ static void test_word_round_trip(void)
 {
     uint32_t word = 0;
     uint64_t t = 0;
-    uint32_t u = 0;
+    uint64_t u = 0;
     uint32_t code = 0;
 
     fprintf(stdout, "  word_round_trip:                  ");
@@ -128,6 +128,15 @@ static void test_word_round_trip(void)
     ASSERT_EQ(t, 1ULL << 47);
     ASSERT_EQ(u, 1U << 31);
     ASSERT_EQ(code, 31U);
+    /* Units above 32 bits: 64 GiB and the build limit, 1 TiB. */
+    ASSERT_TRUE(dyn_word_encode(1ULL << 36, 1ULL << 36, 7, &word));
+    ASSERT_TRUE(dyn_word_decode(word, &t, &u, &code));
+    ASSERT_EQ(t, 1ULL << 36);
+    ASSERT_EQ(u, 1ULL << 36);
+    ASSERT_TRUE(dyn_word_encode(1ULL << 40, MDS_STRIPE_UNIT_MAX_LIMIT, 7,
+                                &word));
+    ASSERT_TRUE(dyn_word_decode(word, &t, &u, &code));
+    ASSERT_EQ(u, MDS_STRIPE_UNIT_MAX_LIMIT);
     fprintf(stdout, "PASS\n");
     passed++;
 }
@@ -136,7 +145,7 @@ static void test_word_rejects(void)
 {
     uint32_t word = 0;
     uint64_t t = 0;
-    uint32_t u = 0;
+    uint64_t u = 0;
     uint32_t code = 0;
 
     fprintf(stdout, "  word_rejects:                     ");
@@ -148,6 +157,14 @@ static void test_word_rejects(void)
     ASSERT_TRUE(!dyn_word_encode(32 * 1024, 4096, 7, &word));          /* T < 64 KiB */
     ASSERT_TRUE(!dyn_word_encode(8 * MIB, 2048, 7, &word));            /* U < 4 KiB */
     ASSERT_TRUE(!dyn_word_encode(1ULL << 48, (uint32_t)MIB, 7, &word)); /* T too big */
+    /* U above the build limit (2 TiB): refused by the encoder, and a
+     * word carrying that code is refused by the decoder -- the way a
+     * binary with a lower limit refuses a wider file. */
+    ASSERT_TRUE(!dyn_word_encode(1ULL << 41, 1ULL << 41, 7, &word));
+    ASSERT_TRUE(dyn_word_encode(1ULL << 40, 1ULL << 40, 7, &word));
+    word = (word & ~(DYN_WORD_FIELD_MASK << DYN_WORD_LOG2U_SHIFT)) |
+           ((41U - DYN_LOG2U_BASE) << DYN_WORD_LOG2U_SHIFT);
+    ASSERT_TRUE(!dyn_word_decode(word, &t, &u, &code));
     ASSERT_TRUE(!dyn_word_decode(MDS_IFLAG_INLINE_STRIPE, &t, &u, &code)); /* no marker */
     ASSERT_TRUE(!dyn_word_decode(MDS_IFLAG_DYN_STRIPE, &t, &u, &code));    /* code 0 */
     fprintf(stdout, "PASS\n");
@@ -481,6 +498,30 @@ static void test_record_round_trip(void)
     ASSERT_EQ(dyn_record_wire_len(rec), 64U + 4U * (12U + 16U));
     len = dyn_record_encode(rec, &g, buf, sizeof(buf));
     ASSERT_EQ(len, 176U);
+    /* The header bytes a 1 MiB-unit record carried before the unit was
+     * widened (little-endian: magic, version 1, word, region 1, width
+     * 4, unit 0x100000, start 8 MiB, end 40 MiB, claim mds 2, the
+     * formerly reserved word at 44 = high word 0, epoch, seq 9). */
+    {
+        static const uint8_t header[64] = {
+            'D', 'S', 'R', '1',  1, 0, 0, 0,
+            0, 0, 0, 0,          1, 0, 0, 0,
+            4, 0, 0, 0,          0x00, 0x00, 0x10, 0x00,
+            0, 0, 0x80, 0, 0, 0, 0, 0,
+            0, 0, 0x80, 0x02, 0, 0, 0, 0,
+            2, 0, 0, 0,          0, 0, 0, 0,
+            0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+            9, 0, 0, 0, 0, 0, 0, 0,
+        };
+        uint8_t expect[64];
+
+        memcpy(expect, header, sizeof(expect));
+        expect[8] = (uint8_t)(g.word & 0xFFU);
+        expect[9] = (uint8_t)((g.word >> 8) & 0xFFU);
+        expect[10] = (uint8_t)((g.word >> 16) & 0xFFU);
+        expect[11] = (uint8_t)((g.word >> 24) & 0xFFU);
+        ASSERT_EQ(memcmp(buf, expect, 64), 0);
+    }
     ASSERT_EQ(dyn_record_decode(buf, len, &g, &back), MDS_OK);
     ASSERT_TRUE(back != NULL);
     ASSERT_EQ(back->region, 1U);
@@ -500,6 +541,40 @@ static void test_record_round_trip(void)
     ASSERT_EQ(dyn_record_encode(rec, &g, buf, 100), 0U);
     free(back);
     free(rec);
+    /* A 64 GiB unit (T = U = 64 GiB, 4/4/16/8): the low word at 20 is
+     * 0 and the high word at 44 is 16; a binary that knows only the
+     * low word refuses the record (non-zero reserved word), this one
+     * decodes it and the region bounds follow the wide unit. */
+    {
+        struct dyn_geom wide;
+        uint32_t word = 0;
+        uint64_t start = 0;
+        uint64_t end = 0;
+
+        ASSERT_TRUE(dyn_word_encode(1ULL << 36, 1ULL << 36, 7, &word));
+        ASSERT_TRUE(dyn_geom_init(&wide, word, &qa_sched));
+        ASSERT_EQ(wide.unit, 1ULL << 36);
+        ASSERT_TRUE(dyn_region_bounds(&wide, 1, &start, &end, NULL));
+        ASSERT_EQ(start, 1ULL << 36);
+        ASSERT_EQ(end, (1ULL << 36) + 4ULL * (1ULL << 36) * 8ULL);
+        rec = sample_record(&wide);
+        ASSERT_TRUE(rec != NULL);
+        len = dyn_record_encode(rec, &wide, buf, sizeof(buf));
+        ASSERT_EQ(len, 176U);
+        ASSERT_EQ(buf[20] | buf[21] | buf[22] | buf[23], 0U);
+        ASSERT_EQ(buf[44], 16U);
+        ASSERT_EQ(buf[45] | buf[46] | buf[47], 0U);
+        back = NULL;
+        ASSERT_EQ(dyn_record_decode(buf, len, &wide, &back), MDS_OK);
+        ASSERT_TRUE(back != NULL);
+        ASSERT_EQ(back->end, end);
+        ASSERT_TRUE(dyn_record_same(rec, back, &wide));
+        /* The same bytes against the 1 MiB geometry are foreign. */
+        free(back);
+        back = NULL;
+        ASSERT_EQ(dyn_record_decode(buf, len, &g, &back), MDS_ERR_IO);
+        free(rec);
+    }
     fprintf(stdout, "PASS\n");
     passed++;
 }

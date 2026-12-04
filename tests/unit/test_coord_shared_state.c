@@ -304,7 +304,8 @@ static void test_layoutget_fused_nosupport_when_slot_null(void)
 {
     struct mds_catalogue cat = make_test_cat();
     struct nfs4_stateid sid;
-    uint32_t sc = 7, su = 7, mc = 7;
+    uint32_t sc = 7, mc = 7;
+    uint64_t su = 7;
     struct mds_ds_map_entry *entries = (struct mds_ds_map_entry *)&cat;
 
     memset(&sid, 0, sizeof(sid));
@@ -327,7 +328,7 @@ static void test_ns_create_with_layout_nosupport_when_slot_null(void)
     struct mds_inode out;
     struct mds_ds_map_entry entry;
     bool layout_ok = true;
-    uint32_t pop_unit = 99;
+    uint64_t pop_unit = 99;
 
     memset(&sid, 0, sizeof(sid));
     memset(&entry, 0xFF, sizeof(entry));
@@ -362,7 +363,7 @@ static struct mds_ds_map_entry g_fused_entry;
 
 static enum mds_status fake_layoutget_fused(
     struct mds_catalogue *cat, uint64_t fileid,
-    uint32_t *stripe_count, uint32_t *stripe_unit,
+    uint32_t *stripe_count, uint64_t *stripe_unit,
     uint32_t *mirror_count, struct mds_ds_map_entry **entries,
     const struct nfs4_stateid *stateid,
     uint64_t clientid, uint32_t iomode, uint64_t offset,
@@ -389,7 +390,8 @@ static void test_layoutget_fused_forwards_arguments(void)
     struct mds_catalogue cat = make_test_cat();
     struct mds_coordination_ops ops;
     struct nfs4_stateid sid;
-    uint32_t sc = 0, su = 0, mc = 0;
+    uint32_t sc = 0, mc = 0;
+    uint64_t su = 0;
     struct mds_ds_map_entry *entries = NULL;
 
     memset(&ops, 0, sizeof(ops));
@@ -444,7 +446,7 @@ static enum mds_status fake_ns_create_with_layout(
     uint64_t layout_offset, uint64_t layout_length,
     const struct nfs4_stateid *layout_stateid, uint32_t layout_mds_id,
     bool *layout_ok, struct mds_ds_map_entry *layout_entry_out,
-    uint32_t *layout_pop_stripe_unit_out)
+    uint64_t *layout_pop_stripe_unit_out)
 {
     (void)inode_flags;
     g_create.cat = cat;
@@ -478,7 +480,7 @@ static void test_ns_create_with_layout_forwards_arguments(void)
     struct mds_inode out;
     struct mds_ds_map_entry entry;
     bool layout_ok = false;
-    uint32_t pop_unit = 0;
+    uint64_t pop_unit = 0;
     int fake_prealloc;
 
     memset(&ops, 0, sizeof(ops));

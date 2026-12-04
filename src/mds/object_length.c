@@ -158,23 +158,22 @@ static enum mds_status map_get(struct object_length_ctx *ctx,
                                uint64_t *stripe_unit,
                                struct mds_ds_map_entry **entries)
 {
-    uint32_t unit32 = 0;
     uint32_t mirrors = 0;
     enum mds_status st;
 
     *entries = NULL;
-    st = mds_cat_stripe_map_get(ctx->cat, fileid, stripe_count, &unit32,
+    *stripe_unit = 0;
+    st = mds_cat_stripe_map_get(ctx->cat, fileid, stripe_count, stripe_unit,
                                 &mirrors, entries);
     if (st != MDS_OK) {
         return st;
     }
-    if (*stripe_count < 2U || mirrors != 1U || unit32 == 0U) {
+    if (*stripe_count < 2U || mirrors != 1U || *stripe_unit == 0U) {
         free(*entries);
         *entries = NULL;
         counter_add(&ctx->files_skipped, 1);
         return MDS_ERR_NOSUPPORT;
     }
-    *stripe_unit = unit32;
     return MDS_OK;
 }
 

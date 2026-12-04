@@ -584,7 +584,7 @@ static int ds_open_write(const char *path, int extra_flags)
  * @param local_offset  Receives the DS-file-local byte offset.
  */
 static void compute_stripe_addr(uint64_t offset,
-                                uint32_t stripe_unit,
+                                uint64_t stripe_unit,
                                 uint32_t stripe_count,
                                 uint32_t *stripe_idx,
                                 uint64_t *local_offset)
@@ -626,7 +626,7 @@ static void compute_stripe_addr(uint64_t offset,
 static enum mds_status proxy_stripe_map_get(struct mds_catalogue *cat,
                                             uint64_t fileid,
                                             uint32_t *stripe_count,
-                                            uint32_t *stripe_unit,
+                                            uint64_t *stripe_unit,
                                             uint32_t *mirror_count,
                                             struct mds_ds_map_entry **entries)
 {
@@ -680,7 +680,8 @@ enum mds_status mds_proxy_read(const struct mds_proxy_ctx *ctx,
                                bool *eof)
 {
     struct mds_ds_map_entry *entries = NULL;
-    uint32_t stripe_count, stripe_unit, mirror_count;
+    uint32_t stripe_count, mirror_count;
+    uint64_t stripe_unit;
     enum mds_status st;
     uint32_t total_read = 0;
     uint32_t bounded_count;
@@ -737,7 +738,7 @@ enum mds_status mds_proxy_read(const struct mds_proxy_ctx *ctx,
         if (stripe_unit > 0) {
             uint64_t remaining = stripe_unit -
                 ((offset + total_read) % stripe_unit);
-            if (chunk > (uint32_t)remaining) {
+            if ((uint64_t)chunk > remaining) {
                 chunk = (uint32_t)remaining;
             }
         }
@@ -846,7 +847,8 @@ enum mds_status mds_proxy_write(const struct mds_proxy_ctx *ctx,
                                 uint32_t *bytes_written)
 {
     struct mds_ds_map_entry *entries = NULL;
-    uint32_t stripe_count, stripe_unit, mirror_count;
+    uint32_t stripe_count, mirror_count;
+    uint64_t stripe_unit;
     enum mds_status st;
     uint32_t total_written = 0;
 
@@ -884,7 +886,7 @@ enum mds_status mds_proxy_write(const struct mds_proxy_ctx *ctx,
         if (stripe_unit > 0) {
             uint64_t remaining = stripe_unit -
                 ((offset + total_written) % stripe_unit);
-            if (chunk > (uint32_t)remaining) {
+            if ((uint64_t)chunk > remaining) {
                 chunk = (uint32_t)remaining;
             }
         }
@@ -1577,13 +1579,14 @@ static int open_ds_file_ex(const struct mds_proxy_ctx *ctx,
                            uint64_t fileid, uint64_t offset,
                            int open_flags,
                            const struct mds_ds_map_entry *pre_entries,
-                           uint32_t pre_sc, uint32_t pre_su, uint32_t pre_mc,
+                           uint32_t pre_sc, uint64_t pre_su, uint32_t pre_mc,
                            uint32_t *out_stripe_idx,
                            uint64_t *out_local_offset)
 {
     struct mds_ds_map_entry *fetched = NULL;
     const struct mds_ds_map_entry *entries;
-    uint32_t stripe_count, stripe_unit, mirror_count;
+    uint32_t stripe_count, mirror_count;
+    uint64_t stripe_unit;
     uint32_t stripe_idx, entry_idx;
     uint64_t local_offset;
     const char *mount;
@@ -1662,7 +1665,8 @@ enum mds_status mds_proxy_allocate(const struct mds_proxy_ctx *ctx,
                                    uint64_t length)
 {
     struct mds_ds_map_entry *entries = NULL;
-    uint32_t stripe_count, stripe_unit, mirror_count;
+    uint32_t stripe_count, mirror_count;
+    uint64_t stripe_unit;
     uint32_t stripe_idx, m;
     uint64_t local_offset;
     enum mds_status st;
@@ -1735,7 +1739,8 @@ enum mds_status mds_proxy_deallocate(const struct mds_proxy_ctx *ctx,
                                      uint64_t length)
 {
     struct mds_ds_map_entry *entries = NULL;
-    uint32_t stripe_count, stripe_unit, mirror_count;
+    uint32_t stripe_count, mirror_count;
+    uint64_t stripe_unit;
     uint32_t stripe_idx, m;
     uint64_t local_offset;
     enum mds_status st;
@@ -2025,7 +2030,7 @@ static int proxy_seek_unit(const struct mds_proxy_ctx *ctx,
 
 /* Exclusive end of the stripe unit containing @current, clamped to
  * the logical file size. */
-static uint64_t proxy_seek_unit_end(uint64_t current, uint32_t stripe_unit,
+static uint64_t proxy_seek_unit_end(uint64_t current, uint64_t stripe_unit,
                                     uint64_t logical_size)
 {
     uint64_t stripe_bytes = (stripe_unit == 0) ? logical_size - current :
@@ -2047,7 +2052,8 @@ enum mds_status mds_proxy_seek(const struct mds_proxy_ctx *ctx,
                                bool *eof)
 {
     struct mds_ds_map_entry *entries = NULL;
-    uint32_t stripe_count, stripe_unit, mirror_count;
+    uint32_t stripe_count, mirror_count;
+    uint64_t stripe_unit;
     enum mds_status st;
     uint64_t current;
     uint64_t *next_alloc = NULL;
@@ -2300,7 +2306,8 @@ enum mds_status mds_proxy_flush_file(const struct mds_proxy_ctx *ctx,
                                      uint64_t fileid)
 {
     struct mds_ds_map_entry *entries = NULL;
-    uint32_t stripe_count = 0, stripe_unit = 0, mirror_count = 0;
+    uint32_t stripe_count = 0, mirror_count = 0;
+    uint64_t stripe_unit = 0;
     enum mds_status st;
 
     if (ctx == NULL || cat == NULL) {

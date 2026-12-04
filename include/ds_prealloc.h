@@ -270,7 +270,7 @@ void ds_prealloc_destroy(struct ds_prealloc_ctx *ctx);
 struct ds_prealloc_batch_request {
     uint32_t  stripe_count;            /**< 1..MDS_MAX_STRIPES. */
     uint32_t  mirror_count;            /**< 1..MDS_MAX_MIRRORS, default 1. */
-    uint32_t  stripe_unit;             /**< Bytes; 0 = ctx default 65536. */
+    uint64_t  stripe_unit;             /**< Bytes; 0 = ctx default 65536. */
     uint8_t   required_mode;           /**< DS_MODE_GENERIC. */
     uint8_t   required_transport;      /**< DS_TRANSPORT_TCP, etc. */
     uint8_t   preferred_transport;     /**< 0 = no preference. */
@@ -296,7 +296,7 @@ struct ds_prealloc_batch_result {
     uint64_t                  fileid;
     uint32_t                  stripe_count;
     uint32_t                  mirror_count;
-    uint32_t                  stripe_unit;
+    uint64_t                  stripe_unit;
     /** Heap-allocated, sized stripe_count * mirror_count.  CALLER
      *  OWNS after MDS_OK.  Released by ds_prealloc_batch_result_destroy.
      *  NULL on any error. */

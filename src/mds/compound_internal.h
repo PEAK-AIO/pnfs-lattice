@@ -109,9 +109,30 @@ bool layout_seqid_at_capacity(void);
 enum nfs4_status layout_select_grant_range(
 	const struct nfs4_arg_layoutget *a,
 	const struct mds_inode *inode,
-	uint32_t configured_stripe_unit,
+	uint64_t configured_stripe_unit,
 	uint64_t *grant_offset,
 	uint64_t *grant_length);
+
+/**
+ * LAYOUTGET stripe-unit ceiling (defined in compound_layout.c).
+ *
+ * A layout of more than one stripe whose unit is above the ceiling set
+ * by compound_layout_set_stripe_unit_max(), or a files layout whose
+ * unit does not fit nfl_util, is not handed out: the client gets
+ * NFS4ERR_LAYOUTUNAVAILABLE and uses MDS I/O, which addresses the
+ * stripes server-side.  @a dyn_file is true for a dynamically striped
+ * file, whose later regions are multi-stripe: its unit is checked
+ * whatever the width of the requested region, so the whole file takes
+ * one I/O path.  A single-stripe layout is never refused for its unit.
+ * Refusals are logged at most once per second.  Exposed for unit tests.
+ *
+ * @return NFS4_OK or NFS4ERR_LAYOUTUNAVAILABLE.
+ */
+enum nfs4_status layout_stripe_unit_status(uint64_t fileid,
+					   uint32_t layout_type,
+					   uint32_t stripe_count,
+					   uint64_t stripe_unit,
+					   bool dyn_file);
 
 /**
  * Read an inode using the request-local snapshot if available.
@@ -974,7 +995,7 @@ cat_xattr_del(struct compound_data *cd, uint64_t fid,
 
 static inline enum mds_status
 cat_stripe_map_get(struct compound_data *cd, uint64_t fid,
-		   uint32_t *sc, uint32_t *su, uint32_t *mc,
+		   uint32_t *sc, uint64_t *su, uint32_t *mc,
 		   struct mds_ds_map_entry **entries)
 {
 	if (cd->cat == NULL) {

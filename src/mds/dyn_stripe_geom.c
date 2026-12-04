@@ -136,21 +136,21 @@ bool dyn_schedule_decode(const uint8_t *buf, uint32_t len,
  * Geometry word
  * ----------------------------------------------------------------------- */
 
-bool dyn_word_encode(uint64_t threshold, uint32_t unit, uint32_t code,
+bool dyn_word_encode(uint64_t threshold, uint64_t unit, uint32_t code,
                      uint32_t *word_out)
 {
     uint32_t log2t;
     uint32_t log2u;
 
     if (word_out == NULL || !is_pow2_u64(threshold) || !is_pow2_u64(unit) ||
-        (uint64_t)unit > threshold ||
+        unit > threshold ||
         code < DYN_SCHED_CODE_MIN || code > DYN_SCHED_CODE_MAX) {
         return false;
     }
     log2t = log2_u64(threshold);
     log2u = log2_u64(unit);
     if (log2t < DYN_LOG2T_BASE || log2t - DYN_LOG2T_BASE > DYN_WORD_FIELD_MASK ||
-        log2u < DYN_LOG2U_BASE || log2u - DYN_LOG2U_BASE > DYN_WORD_FIELD_MASK) {
+        log2u < DYN_LOG2U_BASE || log2u > DYN_LOG2U_MAX) {
         return false;
     }
     *word_out = MDS_IFLAG_DYN_STRIPE |
@@ -160,7 +160,7 @@ bool dyn_word_encode(uint64_t threshold, uint32_t unit, uint32_t code,
     return true;
 }
 
-bool dyn_word_decode(uint32_t flags, uint64_t *threshold, uint32_t *unit,
+bool dyn_word_decode(uint32_t flags, uint64_t *threshold, uint64_t *unit,
                      uint32_t *code)
 {
     uint32_t log2t;
@@ -176,11 +176,12 @@ bool dyn_word_decode(uint32_t flags, uint64_t *threshold, uint32_t *unit,
     log2u = ((flags >> DYN_WORD_LOG2U_SHIFT) & DYN_WORD_FIELD_MASK) +
             DYN_LOG2U_BASE;
     sched_code = (flags >> DYN_WORD_CODE_SHIFT) & DYN_WORD_FIELD_MASK;
-    if (sched_code < DYN_SCHED_CODE_MIN || log2u > log2t || log2u > 31U) {
+    if (sched_code < DYN_SCHED_CODE_MIN || log2u > log2t ||
+        log2u > DYN_LOG2U_MAX) {
         return false;
     }
     *threshold = (uint64_t)1 << log2t;
-    *unit = (uint32_t)1 << log2u;
+    *unit = (uint64_t)1 << log2u;
     *code = sched_code;
     return true;
 }
@@ -690,11 +691,11 @@ uint32_t dyn_record_encode(const struct dyn_region_record *rec,
     put_u32(buf + 8, geom->word);
     put_u32(buf + 12, rec->region);
     put_u32(buf + 16, rec->width);
-    put_u32(buf + 20, geom->unit);
+    put_u32(buf + 20, (uint32_t)(geom->unit & 0xFFFFFFFFU));
     put_u64(buf + 24, rec->start);
     put_u64(buf + 32, rec->end);
     put_u32(buf + 40, rec->claim.mds_id);
-    put_u32(buf + 44, 0U);
+    put_u32(buf + 44, (uint32_t)(geom->unit >> 32));
     put_u64(buf + 48, rec->claim.boot_epoch);
     put_u64(buf + 56, rec->claim.seq);
     pos = DYN_RECORD_HEADER_LEN;
@@ -727,8 +728,9 @@ enum mds_status dyn_record_decode(const uint8_t *buf, uint32_t len,
     if (len < DYN_RECORD_HEADER_LEN || buf[0] != 'D' || buf[1] != 'S' ||
         buf[2] != 'R' || buf[3] != '1' ||
         get_u32(buf + 4) != DYN_RECORD_VERSION ||
-        get_u32(buf + 8) != geom->word || get_u32(buf + 20) != geom->unit ||
-        get_u32(buf + 44) != 0U) {
+        get_u32(buf + 8) != geom->word ||
+        ((uint64_t)get_u32(buf + 20) |
+         ((uint64_t)get_u32(buf + 44) << 32)) != geom->unit) {
         return MDS_ERR_IO;
     }
     region = get_u32(buf + 12);

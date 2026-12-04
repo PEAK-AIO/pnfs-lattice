@@ -395,10 +395,61 @@ connections but many NFSv4.1 session slots use more of the worker pool;
 the cost is up to this many in-flight request buffers per connection.
 .TP
 .B stripe_unit_bytes
-.I uint
+.IR uint ,
+range
+.I "1..stripe_unit_max_bytes"
 (default
 .BR 65536 ).
-Default stripe unit for new layouts.
+Stripe unit of new fixed-width files in bytes.  Digits only: a value
+such as
+.B 64k
+or one beyond 64 bits is a fatal configuration error.  Above 2 GiB the
+unit must be a power of two.  A unit of 4 GiB or more needs
+.B default_mirror_count
+= 1 and
+.B catalogue_backend
+=
+.B rondb
+or
+.BR memdb :
+the other back ends and the mirrored movers store a 32-bit unit and
+refuse wider values.
+.B stripe_unit
+is accepted as an alias.
+.TP
+.B stripe_unit_max_bytes
+.IR uint ,
+a power of two in
+.I "2147483648..1099511627776"
+(default
+.BR 2147483648 ,
+2 GiB).
+The largest stripe unit this head accepts in the keys above and hands
+out in a layout of more than one stripe.  A LAYOUTGET for a file
+striped with a wider unit is answered
+.B NFS4ERR_LAYOUTUNAVAILABLE
+and the client uses MDS I/O, which addresses the stripes server-side.
+Raise the ceiling only where every client that can mount this head runs
+a kernel with the 64-bit flex-files stripe-unit fix (mainline
+.BR 0cc1191538b1 ,
+6.18.61 / 7.3.2 / 7.4): older clients divide by the low 32 bits of the
+unit.  A head at the default never hands out such a layout, whichever
+head created the file.  On the
+.B rondb
+back end a head started with the ceiling above 2 GiB raises the
+catalogue schema version to 11 (logged WARN); builds without the 64-bit
+stripe unit then refuse to start against that cluster.  Roll back by
+removing every file striped with a unit above 4 GiB - 1 with this build,
+then
+.BR "mds_backend_probe --config <conf> --wide-units-rollback" ,
+which refuses while such a stripe-map header remains and otherwise sets
+the version back to 10.  A cluster whose
+.B mds_stripe_maps
+table predates this release needs the column
+.B stripe_unit_hi
+added with a copying ALTER (see docs/config-keys.md) before the
+ceiling is raised; a head started with the ceiling above 2 GiB without
+it logs the action and does not start.
 .TP
 .BR default_stripe_count ", " default_mirror_count
 .I uint

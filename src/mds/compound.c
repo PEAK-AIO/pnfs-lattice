@@ -813,7 +813,7 @@ void compound_maybe_enqueue_ds_prepare(struct compound_data *cd,
 {
 	struct mds_ds_map_entry *entries = NULL;
 	uint32_t stripe_count = 0;
-	uint32_t stripe_unit = 0;
+	uint64_t stripe_unit = 0;
 	uint32_t mirror_count = 0;
 	uint32_t total;
 	uint32_t i;
@@ -2341,7 +2341,8 @@ static void revoke_unused_pregrant(struct compound_data *cd)
 {
 	struct mds_ds_map_entry *sme = NULL;
 	struct layout_ds_id_list ds_list = { 0 };
-	uint32_t sc, su, mc;
+	uint32_t sc, mc;
+	uint64_t su;
 	enum mds_status st;
 	bool have_ds_list = false;
 

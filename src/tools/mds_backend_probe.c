@@ -8,6 +8,9 @@
  *   --probe      Health check (canary read/write)
  *   --bootstrap  One-time schema/subspace creation
  *   --cleanup    Explicit teardown (lab reset)
+ *   --wide-units-rollback
+ *                Undo the wide-stripe-unit schema guard (refused while a
+ *                file with a unit above 4 GiB - 1 remains)
  *
  * No compound dispatch, no DS dependency, no NFS semantics.
  */
@@ -31,11 +34,16 @@ static void usage(const char *prog)
 {
     (void)fprintf(stderr,
         "Usage: %s --config <path> [--probe] [--bootstrap] [--cleanup]\n"
+        "       [--wide-units-rollback]\n"
         "\n"
         "  --config <path>   MDS config file (required)\n"
         "  --probe           Run health probe against selected backend\n"
         "  --bootstrap       One-time schema/subspace creation\n"
         "  --cleanup         Teardown backend schema (lab reset)\n"
+        "  --wide-units-rollback\n"
+        "                    Set the schema version back from the\n"
+        "                    wide-stripe-unit guard; refused while a\n"
+        "                    file with a unit above 4 GiB - 1 remains\n"
         "\n"
         "Backend is selected by CatalogueBackend in the config file.\n",
         prog);
@@ -56,6 +64,21 @@ static enum mds_status run_bootstrap(const struct mds_config *cfg,
         return st;
     }
     (void)fprintf(stdout, "Bootstrap: unsupported backend.\n");
+    return MDS_ERR_INVAL;
+}
+
+/* Undo the wide-stripe-unit guard; same backend gating. */
+static enum mds_status run_wide_units_rollback(const struct mds_config *cfg,
+                                               struct mds_catalogue *cat)
+{
+    if (cfg->catalogue_backend == MDS_BACKEND_RONDB) {
+        enum mds_status st = mds_rondb_wide_units_rollback(cat);
+
+        (void)fprintf(stdout, "RonDB wide-units rollback: %s\n",
+                      st == MDS_OK ? "OK" : mds_status_str(st));
+        return st;
+    }
+    (void)fprintf(stdout, "Wide-units rollback: unsupported backend.\n");
     return MDS_ERR_INVAL;
 }
 
@@ -81,6 +104,7 @@ int main(int argc, char *argv[])
     bool do_probe = false;
     bool do_bootstrap = false;
     bool do_cleanup = false;
+    bool do_wide_rollback = false;
     struct mds_config cfg;
     struct mds_catalogue *cat = NULL;
     enum mds_status st;
@@ -91,18 +115,20 @@ int main(int argc, char *argv[])
         {"probe",     no_argument,       NULL, 'p'},
         {"bootstrap", no_argument,       NULL, 'b'},
         {"cleanup",   no_argument,       NULL, 'x'},
+        {"wide-units-rollback", no_argument, NULL, 'w'},
         {"help",      no_argument,       NULL, 'h'},
         {NULL, 0, NULL, 0}
     };
 
     int opt;
     /* NOLINTNEXTLINE(concurrency-mt-unsafe) */
-    while ((opt = getopt_long(argc, argv, "c:pbxh", long_opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "c:pbxwh", long_opts, NULL)) != -1) {
         switch (opt) {
         case 'c': config_path = optarg; break;
         case 'p': do_probe = true; break;
         case 'b': do_bootstrap = true; break;
         case 'x': do_cleanup = true; break;
+        case 'w': do_wide_rollback = true; break;
         case 'h':
         default:
             usage(argv[0]);
@@ -116,9 +142,9 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    if (!do_probe && !do_bootstrap && !do_cleanup) {
+    if (!do_probe && !do_bootstrap && !do_cleanup && !do_wide_rollback) {
         (void)fprintf(stderr, "ERROR: specify at least one of "
-                "--probe, --bootstrap, --cleanup\n");
+                "--probe, --bootstrap, --cleanup, --wide-units-rollback\n");
         return 1;
     }
 
@@ -173,6 +199,17 @@ int main(int argc, char *argv[])
                 latency_ms);
         if (st != MDS_OK) {
             final_st = st;
+        }
+    }
+
+    /* Wide-stripe-unit guard rollback. */
+    if (do_wide_rollback) {
+        enum mds_status cmd_st;
+
+        (void)fprintf(stdout, "Running wide-units rollback...\n");
+        cmd_st = run_wide_units_rollback(&cfg, cat);
+        if (cmd_st != MDS_OK) {
+            final_st = cmd_st;
         }
     }
 

@@ -130,7 +130,7 @@ struct rpc_server {
     _Atomic int              running;
 
     uint32_t                 mds_id;
-    uint32_t                 stripe_unit;
+    uint64_t                 stripe_unit;
     uint32_t                 max_conns;
     uint16_t                 port;
     uint16_t                 ds_rdma_port;

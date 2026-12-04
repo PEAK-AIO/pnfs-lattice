@@ -116,7 +116,7 @@ struct dyn_stripe_ctx {
     /* Configuration snapshot. */
     bool     enabled;
     uint64_t threshold;
-    uint32_t unit;
+    uint64_t unit;
     uint32_t code;
     struct dyn_schedule sched;
     uint32_t word;
@@ -834,7 +834,7 @@ enum mds_status dyn_stripe_geom_of(struct dyn_stripe_ctx *ctx,
                                    struct dyn_geom *geom)
 {
     uint64_t threshold;
-    uint32_t unit;
+    uint64_t unit;
     uint32_t code;
     struct dyn_schedule sched;
 
@@ -1088,7 +1088,7 @@ static enum mds_status region0_entry(struct dyn_stripe_ctx *ctx,
 {
     struct mds_ds_map_entry *entries = NULL;
     uint32_t sc = 0;
-    uint32_t su = 0;
+    uint64_t su = 0;
     uint32_t mc = 0;
     enum mds_status st;
 

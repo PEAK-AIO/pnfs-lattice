@@ -39,7 +39,7 @@ static uint32_t bucket_of(uint64_t fid)
 struct lce {
     uint64_t                  fileid;
     uint32_t                  stripe_count;
-    uint32_t                  stripe_unit;
+    uint64_t                  stripe_unit;
     uint32_t                  mirror_count;
     struct mds_ds_map_entry  *entries;   /* heap copy; size = stripe_count * mirror_count */
     struct lce               *hash_next; /* chained hash collision list */
@@ -213,7 +213,7 @@ void layout_cache_destroy(struct layout_cache *lc)
 }
 
 int layout_cache_get(struct layout_cache *lc, uint64_t fileid,
-                     uint32_t *stripe_count, uint32_t *stripe_unit,
+                     uint32_t *stripe_count, uint64_t *stripe_unit,
                      uint32_t *mirror_count,
                      struct mds_ds_map_entry **entries)
 {
@@ -260,7 +260,7 @@ int layout_cache_get(struct layout_cache *lc, uint64_t fileid,
 }
 
 int layout_cache_put(struct layout_cache *lc, uint64_t fileid,
-                     uint32_t stripe_count, uint32_t stripe_unit,
+                     uint32_t stripe_count, uint64_t stripe_unit,
                      uint32_t mirror_count,
                      const struct mds_ds_map_entry *entries)
 {

@@ -404,7 +404,7 @@ enum mds_status ds_prealloc_batch(
     struct mds_ds_info *ds_list = NULL;
     struct mds_ds_map_entry *entries = NULL;
     uint32_t ds_count = 0, n;
-    uint32_t stripe_unit;
+    uint64_t stripe_unit;
     uint64_t fileid = 0;
     enum mds_status st;
 

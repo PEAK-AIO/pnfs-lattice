@@ -277,9 +277,26 @@ enum mds_status rename_2pc_initiate(
 	    return st;
 	}
 
+	/* The source's stripe map, sent with the inode (both MDS nodes
+	 * share the DS pool).  The payload carries the stripe unit in
+	 * 32 bits; a wider unit is refused here, before the journal is
+	 * written, so no half-done rename can result. */
+	struct mds_ds_map_entry *sm_entries = NULL;
+	uint32_t sm_sc = 0, sm_mc = 0;
+	uint64_t sm_su = 0;
+	if (mds_cat_stripe_map_get(cat, src_child, &sm_sc, &sm_su, &sm_mc,
+	                           &sm_entries) != MDS_OK) {
+	    sm_entries = NULL;
+	}
+	if (sm_entries != NULL && sm_su > UINT32_MAX) {
+	    free(sm_entries);
+	    return MDS_ERR_NOSUPPORT;
+	}
+
 	/* Allocate txn_id + write PREPARED journal in one txn. */
 	st = mds_cat_txn_begin(cat, MDS_CAT_TXN_WRITE, &ct);
 	if (st != MDS_OK) {
+	    free(sm_entries);
 	    return st;
 	}
 
@@ -287,6 +304,7 @@ enum mds_status rename_2pc_initiate(
 	st = mds_cat_alloc_fileid(cat, ct, &txn_id);
 	if (st != MDS_OK) {
 	    mds_cat_txn_abort(ct);
+	    free(sm_entries);
 	    return st;
 	}
 
@@ -313,39 +331,36 @@ enum mds_status rename_2pc_initiate(
 	st = rename_2pc_journal_put(cat, ct, &ctx);
 	if (st != MDS_OK) {
 	    mds_cat_txn_abort(ct);
+	    free(sm_entries);
 	    return st;
 	}
 
 	if (mds_cat_txn_commit(ct) != MDS_OK) {
+	    free(sm_entries);
 	    return MDS_ERR_IO;
 	}
 	ct = NULL;
 
-	/* Build combined payload: inode + stripe map.
-	 * Both MDS nodes share the same DS pool, so stripe entries
-	 * (ds_id + NFS file handle) are valid on either MDS. */
+	/* Build combined payload: inode + stripe map (read above).  The
+	 * stripe unit travels as 32 bits; it was checked to fit. */
 	uint8_t payload_buf[sizeof(src_inode) + 12 + sizeof(struct mds_ds_map_entry) * 16];
 	size_t payload_len = sizeof(src_inode);
 	memcpy(payload_buf, &src_inode, sizeof(src_inode));
 
-	{
-	    struct mds_ds_map_entry *sm_entries = NULL;
-	    uint32_t sm_sc = 0, sm_su = 0, sm_mc = 0;
-	    if (mds_cat_stripe_map_get(cat, src_child,
-	                                &sm_sc, &sm_su, &sm_mc,
-	                                &sm_entries) == MDS_OK && sm_entries) {
-	        uint32_t total = sm_sc * sm_mc;
-	        size_t sm_size = 12 + total * sizeof(struct mds_ds_map_entry);
-	        if (payload_len + sm_size <= sizeof(payload_buf)) {
-	            uint8_t *p = payload_buf + payload_len;
-	            memcpy(p, &sm_sc, 4); p += 4;
-	            memcpy(p, &sm_su, 4); p += 4;
-	            memcpy(p, &sm_mc, 4); p += 4;
-	            memcpy(p, sm_entries, total * sizeof(*sm_entries));
-	            payload_len += sm_size;
-	        }
-	        free(sm_entries);
+	if (sm_entries != NULL) {
+	    uint32_t total = sm_sc * sm_mc;
+	    uint32_t sm_su32 = (uint32_t)sm_su;
+	    size_t sm_size = 12 + total * sizeof(struct mds_ds_map_entry);
+	    if (payload_len + sm_size <= sizeof(payload_buf)) {
+	        uint8_t *p = payload_buf + payload_len;
+	        memcpy(p, &sm_sc, 4); p += 4;
+	        memcpy(p, &sm_su32, 4); p += 4;
+	        memcpy(p, &sm_mc, 4); p += 4;
+	        memcpy(p, sm_entries, total * sizeof(*sm_entries));
+	        payload_len += sm_size;
 	    }
+	    free(sm_entries);
+	    sm_entries = NULL;
 	}
 
 	/* Send PrepareRename to remote. */
@@ -1163,7 +1178,8 @@ enum mds_status rename_2pc_initiate_local_shard(
         if (!replaced_had_links) {
             /* Enqueue GC for DS data files. */
             struct mds_ds_map_entry *rep_sm = NULL;
-            uint32_t rep_sc = 0, rep_su = 0, rep_mc = 0;
+            uint32_t rep_sc = 0, rep_mc = 0;
+            uint64_t rep_su = 0;
             if (mds_cat_stripe_map_get(dcat, replaced_fid,
                                        &rep_sc, &rep_su, &rep_mc,
                                        &rep_sm) == MDS_OK &&

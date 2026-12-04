@@ -138,7 +138,7 @@ static void test_geom_tier1_by_size(void)
         .flags                 = 0,
     };
     uint32_t sc = 1;
-    uint32_t su = 65536;
+    uint64_t su = 65536;
     bool overridden = hpc_hint_select_geometry(&h, 200, &sc, &su);
     ASSERT_TRUE(overridden);
     ASSERT_EQ(sc, 200u);
@@ -158,7 +158,7 @@ static void test_geom_tier1_by_clients(void)
         .flags                 = 0,
     };
     uint32_t sc = 1;
-    uint32_t su = 65536;
+    uint64_t su = 65536;
     bool overridden = hpc_hint_select_geometry(&h, 32, &sc, &su);
     ASSERT_TRUE(overridden);
     ASSERT_EQ(sc, 32u);
@@ -178,7 +178,7 @@ static void test_geom_tier1_caps_at_max_stripes(void)
         .flags                 = 0,
     };
     uint32_t sc = 1;
-    uint32_t su = 65536;
+    uint64_t su = 65536;
     /* Pretend we have more DSes than MDS_MAX_STRIPES. */
     bool overridden = hpc_hint_select_geometry(
         &h, MDS_MAX_STRIPES + 100, &sc, &su);
@@ -200,7 +200,7 @@ static void test_geom_tier2(void)
         .flags                 = 0,
     };
     uint32_t sc = 1;
-    uint32_t su = 65536;
+    uint64_t su = 65536;
     bool overridden = hpc_hint_select_geometry(&h, 100, &sc, &su);
     ASSERT_TRUE(overridden);
     ASSERT_EQ(sc, 64u);
@@ -220,7 +220,7 @@ static void test_geom_tier2_clamps_to_online(void)
         .flags                 = 0,
     };
     uint32_t sc = 1;
-    uint32_t su = 65536;
+    uint64_t su = 65536;
     /* Only 16 DSes online, but tier 2 wants 64. */
     bool overridden = hpc_hint_select_geometry(&h, 16, &sc, &su);
     ASSERT_TRUE(overridden);
@@ -241,7 +241,7 @@ static void test_geom_tier0_no_override(void)
         .flags                 = 0,
     };
     uint32_t sc = 7;       /* sentinel default */
-    uint32_t su = 65536;   /* sentinel default */
+    uint64_t su = 65536;   /* sentinel default */
     bool overridden = hpc_hint_select_geometry(&h, 32, &sc, &su);
     ASSERT_TRUE(!overridden);
     ASSERT_EQ(sc, 7u);
@@ -261,7 +261,7 @@ static void test_geom_zero_dses(void)
         .flags                 = 0,
     };
     uint32_t sc = 7;
-    uint32_t su = 65536;
+    uint64_t su = 65536;
     bool overridden = hpc_hint_select_geometry(&h, 0, &sc, &su);
     ASSERT_TRUE(!overridden);
     ASSERT_EQ(sc, 7u);
@@ -277,7 +277,7 @@ static void test_geom_null_args(void)
 
     struct pnfs_hpc_hint h = {0};
     uint32_t sc = 1;
-    uint32_t su = 65536;
+    uint64_t su = 65536;
     ASSERT_TRUE(!hpc_hint_select_geometry(NULL, 4, &sc, &su));
     ASSERT_TRUE(!hpc_hint_select_geometry(&h, 4, NULL, &su));
     ASSERT_TRUE(!hpc_hint_select_geometry(&h, 4, &sc, NULL));
@@ -353,7 +353,7 @@ static void test_atomic_wide_create(void)
     struct mds_inode parent_after;
     struct mds_ds_map_entry *read_entries = NULL;
     uint32_t stripe_count = 0;
-    uint32_t stripe_unit = 0;
+    uint64_t stripe_unit = 0;
     uint32_t mirror_count = 0;
     uint64_t fileid = 0;
     uint64_t collision_fileid = 0;
@@ -607,7 +607,7 @@ static void test_pending_recovery_complete_map(void)
     struct mds_inode pending;
     struct mds_inode recovered;
     uint32_t stripe_count = 0;
-    uint32_t stripe_unit = 0;
+    uint64_t stripe_unit = 0;
     uint32_t mirror_count = 0;
 
     fprintf(stdout, "  pending_recovery_complete_map:    ");
@@ -697,7 +697,7 @@ static void test_geom_unknown_flags_ignored(void)
         .flags                 = 0xFFFFFFFFU,
     };
     uint32_t sc = 7;
-    uint32_t su = 65536;
+    uint64_t su = 65536;
     bool overridden = hpc_hint_select_geometry(&h, 32, &sc, &su);
     ASSERT_TRUE(!overridden);
     ASSERT_EQ(sc, 7u);

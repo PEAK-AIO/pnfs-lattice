@@ -57,7 +57,8 @@ int mover_relocate_file(const struct mover_ctx *ctx,
     }
 
     /* -- Step a: Revalidate stripe map via catalogue vtable. -- */
-    uint32_t sc, su, mc;
+    uint32_t sc, mc;
+    uint64_t su;
     struct mds_ds_map_entry *entries = NULL;
     st = mds_cat_stripe_map_get(ctx->cat, fileid, &sc, &su, &mc, &entries);
     if (st != MDS_OK) {
@@ -187,7 +188,8 @@ int mover_relocate_file(const struct mover_ctx *ctx,
     }
 
     /* -- Step h: Revalidate stripe map before commit. -- */
-    uint32_t sc2, su2, mc2;
+    uint32_t sc2, mc2;
+    uint64_t su2;
     struct mds_ds_map_entry *entries2 = NULL;
     st = mds_cat_stripe_map_get(ctx->cat, fileid, &sc2, &su2, &mc2, &entries2);
     if (st != MDS_OK) {
