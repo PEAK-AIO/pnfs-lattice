@@ -4149,8 +4149,11 @@ static void handle_ds_add_admin(const struct cluster_server *srv,
                                 int conn_fd,
                                 const uint8_t *payload, uint32_t plen)
 {
-    /* ds_id(4) tier(4) total(8) used(8) port(2) addr_len(2) addr */
-    if (srv->cq == NULL || plen < 28) {
+    /* ds_id(4) tier(4) total(8) used(8) port(2) addr_len(2) addr.
+     * Like set-state / remove below, the direct-catalogue (RonDB, no
+     * commit queue) path is served too; the dispatch at the end picks
+     * the queue when there is one. */
+    if ((srv->cq == NULL && srv->cat == NULL) || plen < 28) {
         send_status_resp(conn_fd, CT_MSG_DS_ADD_RESP, MDS_ERR_INVAL);
         return;
     }
@@ -7025,6 +7028,14 @@ static void handle_hpc_mode_set_admin(
         : (inode.flags & MDS_IFLAG_HPC_SHARED) != 0U;
     if (!changed) {
         send_status_resp(conn_fd, CT_MSG_HPC_MODE_SET_RESP, MDS_OK);
+        return;
+    }
+    /* A dynamically striped file has an immutable geometry of its own
+     * (dyn_stripe_geom.h) and cannot become HPC-Shared; the same rule
+     * the control xattr applies (hpc_shared_xattr_apply). */
+    if (enabled && inode.type == MDS_FTYPE_REG &&
+        (inode.flags & MDS_IFLAG_DYN_STRIPE) != 0U) {
+        send_status_resp(conn_fd, CT_MSG_HPC_MODE_SET_RESP, MDS_ERR_INVAL);
         return;
     }
 

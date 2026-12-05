@@ -563,6 +563,20 @@ int rondb_shim_xattr_put(void *handle, uint64_t fileid,
 int rondb_shim_xattr_del(void *handle, uint64_t fileid,
                          const char *name);
 
+/** Insert an xattr row only if absent, guarded by the owning inode row
+ *  (read LM_Read in the same NDB transaction): inode_type must equal
+ *  required_type (0 = any), flags must contain required_flags and none
+ *  of forbidden_flags.  The inode row is not modified.
+ *  Returns 0 inserted, 1 EXISTS (duplicate key, nothing written),
+ *  2 guard failed or inode missing (nothing written), -2 transient NDB
+ *  error after the insert was sent (outcome unknown), -1 error. */
+int rondb_shim_xattr_insert_guarded(void *handle, uint64_t fileid,
+                                    const char *name,
+                                    const uint8_t *val, uint32_t val_len,
+                                    uint8_t required_type,
+                                    uint32_t required_flags,
+                                    uint32_t forbidden_flags);
+
 /** Xattr list callback for shim. Return 0 to continue, non-zero to stop. */
 typedef int (*rondb_xattr_list_cb)(const char *name, uint32_t name_len,
                                    void *ctx);

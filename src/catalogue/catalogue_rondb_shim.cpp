@@ -7069,6 +7069,147 @@ int rondb_shim_xattr_put(void *handle, uint64_t fileid,
     return 0;
 }
 
+/*
+ * Insert-if-absent of an xattr row guarded by the owning inode, in ONE
+ * NDB transaction hinted to the inode's partition (both tables are
+ * partitioned by fileid):
+ *
+ *   1. readTuple(LM_Read) of the inode row, fetching inode_type and
+ *      flags; execute(NoCommit).  626 -> verdict 2 (nothing written).
+ *      The shared lock is held to the commit, so a finaliser that wants
+ *      to set a deletion flag or delete the row waits behind this
+ *      transaction (it takes LM_Exclusive), and one that already did is
+ *      seen here: no row can be published for a file whose deletion
+ *      has started.
+ *   2. guard: type / required / forbidden flag bits -> verdict 2.
+ *   3. insertTuple of the xattr row; execute(Commit).  A duplicate key
+ *      (ConstraintViolation, 630) -> verdict 1, nothing written; a
+ *      temporary error -> -2 (the commit may have landed, the caller
+ *      re-sends the identical row and treats EXISTS as landed).
+ *
+ * Dynamic striping publishes region records with this: every head
+ * inserts its own candidate and exactly one wins per name.
+ */
+int rondb_shim_xattr_insert_guarded(void *handle, uint64_t fileid,
+                                    const char *name,
+                                    const uint8_t *val, uint32_t val_len,
+                                    uint8_t required_type,
+                                    uint32_t required_flags,
+                                    uint32_t forbidden_flags)
+{
+    rondb_shim_handle *state = rondb_checked_handle(handle, nullptr);
+    NdbDictionary::Dictionary *dict;
+    const NdbDictionary::Table *ino_tbl;
+    const NdbDictionary::Table *xa_tbl;
+    NdbTransaction *tx;
+    NdbOperation *rd;
+    NdbOperation *ins;
+    NdbRecAttr *a_type;
+    NdbRecAttr *a_flags;
+    NdbBlob *blob_handle;
+    NdbError err;
+    uint8_t name_enc[MDS_XATTR_NAME_MAX + 2];
+    uint32_t name_enc_len = 0;
+    uint32_t flags;
+
+    if (state == nullptr || name == nullptr ||
+        (val_len > 0 && val == nullptr) || val_len > MDS_XATTR_VAL_MAX) {
+        return -1;
+    }
+    if (rondb_encode_varbinary_string(name, 1U, name_enc, sizeof(name_enc),
+                                      &name_enc_len) != 0) {
+        return -1;
+    }
+    dict = rondb_get_dictionary(state);
+    if (dict == nullptr) { return -1; }
+    ino_tbl = dict->getTable(RONDB_TBL_INODES);
+    xa_tbl = dict->getTable(RONDB_TBL_XATTRS);
+    if (ino_tbl == nullptr || xa_tbl == nullptr) { return -1; }
+
+    {
+        uint8_t pk_buf[8];
+        rondb_put_hint_u64(pk_buf, fileid);
+        tx = rondb_get_ndb(state)->startTransaction(ino_tbl,
+                                                    (const char *)pk_buf, 8);
+    }
+    if (tx == nullptr) {
+        return rondb_report_error(rondb_get_ndb(state)->getNdbError(),
+                                  "xattr_insert_guarded startTx");
+    }
+
+    /* 1. Inode row under a shared lock. */
+    rd = tx->getNdbOperation(ino_tbl);
+    if (rd == nullptr) {
+        err = tx->getNdbError();
+        rondb_get_ndb(state)->closeTransaction(tx);
+        return rondb_report_error(err, "xattr_insert_guarded rdOp");
+    }
+    rd->readTuple(NdbOperation::LM_Read);
+    (void)rondb_equal_u64(rd, RONDB_INO_COL_FILEID, fileid);
+    a_type = rd->getValue(RONDB_INO_COL_TYPE, nullptr);
+    a_flags = rd->getValue(RONDB_INO_COL_FLAGS, nullptr);
+    if (a_type == nullptr || a_flags == nullptr) {
+        err = tx->getNdbError();
+        rondb_get_ndb(state)->closeTransaction(tx);
+        return rondb_report_error(err, "xattr_insert_guarded getValue");
+    }
+    if (tx->execute(NdbTransaction::NoCommit) == -1) {
+        err = tx->getNdbError();
+        rondb_get_ndb(state)->closeTransaction(tx);
+        if (err.code == 626) { return 2; }
+        if (rondb_is_temporary(err)) { return -2; }
+        return rondb_report_error(err, "xattr_insert_guarded read");
+    }
+    if (rd->getNdbError().code == 626) {
+        rondb_get_ndb(state)->closeTransaction(tx);
+        return 2;
+    }
+
+    /* 2. The guard. */
+    flags = a_flags->u_32_value();
+    if ((required_type != 0U &&
+         (uint8_t)a_type->u_8_value() != required_type) ||
+        (flags & required_flags) != required_flags ||
+        (flags & forbidden_flags) != 0U) {
+        rondb_get_ndb(state)->closeTransaction(tx);  /* abort: nothing written */
+        return 2;
+    }
+
+    /* 3. Insert-only write of the xattr row. */
+    ins = tx->getNdbOperation(xa_tbl);
+    if (ins == nullptr) {
+        err = tx->getNdbError();
+        rondb_get_ndb(state)->closeTransaction(tx);
+        return rondb_report_error(err, "xattr_insert_guarded insOp");
+    }
+    ins->insertTuple();
+    (void)rondb_equal_u64(ins, RONDB_XA_COL_FILEID, fileid);
+    ins->equal(RONDB_XA_COL_ATTR_NAME, (const char *)name_enc, name_enc_len);
+    blob_handle = ins->getBlobHandle(RONDB_XA_COL_VALUE);
+    if (blob_handle == nullptr) {
+        err = ins->getNdbError();
+        rondb_get_ndb(state)->closeTransaction(tx);
+        return rondb_report_error(err, "xattr_insert_guarded getBlobHandle");
+    }
+    if (blob_handle->setValue(val_len > 0 ? val : nullptr, val_len) != 0) {
+        err = blob_handle->getNdbError();
+        rondb_get_ndb(state)->closeTransaction(tx);
+        return rondb_report_error(err, "xattr_insert_guarded setValue");
+    }
+    if (tx->execute(NdbTransaction::Commit) == -1) {
+        err = tx->getNdbError();
+        rondb_get_ndb(state)->closeTransaction(tx);
+        if (err.classification == NdbError::ConstraintViolation ||
+            err.code == 630) {
+            return 1;
+        }
+        if (rondb_is_temporary(err)) { return -2; }
+        return rondb_report_error(err, "xattr_insert_guarded commit");
+    }
+    rondb_get_ndb(state)->closeTransaction(tx);
+    return 0;
+}
+
 int rondb_shim_xattr_del(void *handle, uint64_t fileid,
                          const char *name)
 {

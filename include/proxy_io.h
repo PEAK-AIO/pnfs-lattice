@@ -451,6 +451,44 @@ enum mds_status mds_proxy_truncate_ds_file(const struct mds_proxy_ctx *ctx,
                                             uint32_t mirror);
 
 /* -----------------------------------------------------------------------
+ * Dynamic striping helpers (dyn_stripe.c).  See the definitions for
+ * the status contract of each.
+ * ----------------------------------------------------------------------- */
+
+/** Exclusive create (O_EXCL) of a DS data file plus server FH capture.
+ *  MDS_ERR_EXISTS when the name is taken (nothing created).
+ *  @param fh_len In: capacity of fh_out (> 0).  Out: handle length. */
+enum mds_status mds_proxy_create_ds_file_excl_fh(
+    const struct mds_proxy_ctx *ctx,
+    uint32_t ds_id, uint64_t fileid,
+    uint32_t stripe, uint32_t mirror,
+    uint8_t *fh_out, uint32_t *fh_len);
+
+/** Hard-link a DS data file under a second name on the same DS.
+ *  MDS_ERR_EXISTS when the new name is taken, MDS_ERR_NOSUPPORT when
+ *  the DS refuses links. */
+enum mds_status mds_proxy_link_ds_file(const struct mds_proxy_ctx *ctx,
+                                       uint32_t ds_id,
+                                       uint64_t src_fileid, uint32_t src_stripe,
+                                       uint32_t src_mirror,
+                                       uint64_t dst_fileid, uint32_t dst_stripe,
+                                       uint32_t dst_mirror);
+
+/** Set a DS data file to exactly @p length bytes (grow = sparse tail). */
+enum mds_status mds_proxy_truncate_ds_file_to(const struct mds_proxy_ctx *ctx,
+                                              uint32_t ds_id,
+                                              uint64_t fileid,
+                                              uint32_t stripe,
+                                              uint32_t mirror,
+                                              uint64_t length);
+
+/** Copy the registered mount path of @p ds_id into @p buf (NUL
+ *  terminated).  MDS_ERR_NOTFOUND when the DS is not mounted here,
+ *  MDS_ERR_INVAL when @p buf is too small. */
+enum mds_status mds_proxy_mount_path(const struct mds_proxy_ctx *ctx,
+                                     uint32_t ds_id, char *buf, size_t cap);
+
+/* -----------------------------------------------------------------------
  * NFSv4.2 proxy operations
  * ----------------------------------------------------------------------- */
 

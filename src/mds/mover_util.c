@@ -21,6 +21,7 @@
 #include "open_state.h"
 #include "fh_util.h"
 #include "mds_log.h"
+#include "dyn_stripe_geom.h"
 
 /* ----------------------------------------------------------------------- *
  * Constants
@@ -41,6 +42,19 @@ int mover_relocate_file(const struct mover_ctx *ctx,
                         uint32_t stripe_idx)
 {
     enum mds_status st;
+
+    /* Dynamically striped files (dyn_stripe.h) are mapped by their
+     * region records, which name DS and coordinate of every object; a
+     * stripe-map relocation would strand those.  Skipped until the
+     * mover is taught the records. */
+    {
+        struct mds_inode mark;
+
+        if (mds_cat_ns_getattr(ctx->cat, fileid, &mark) == MDS_OK &&
+            dyn_flags_marked(mark.flags)) {
+            return 0;
+        }
+    }
 
     /* -- Step a: Revalidate stripe map via catalogue vtable. -- */
     uint32_t sc, su, mc;

@@ -321,6 +321,19 @@ void mds_cat_txn_abort(struct mds_cat_txn *txn)
  * Authority ops dispatch -- Namespace
  * ----------------------------------------------------------------------- */
 
+/* Extra create-time inode flags: only the dynamic striping geometry
+ * word, and only on a regular file. */
+static bool create_flags_admissible(uint32_t inode_flags,
+                                    enum mds_file_type type)
+{
+    if (inode_flags == 0U) {
+        return true;
+    }
+    return (inode_flags & ~MDS_IFLAG_DYN_WORD_MASK) == 0U &&
+           (inode_flags & MDS_IFLAG_DYN_STRIPE) != 0U &&
+           type == MDS_FTYPE_REG;
+}
+
 enum mds_status mds_cat_ns_create(struct mds_catalogue *cat,
                                   struct mds_cat_txn *txn,
                                   uint64_t parent_fileid,
@@ -336,7 +349,28 @@ enum mds_status mds_cat_ns_create(struct mds_catalogue *cat,
     }
     return CAT_TIMED(MDS_CATOP_NS_CREATE,
         cat->auth_ops->ns_create(cat, txn, parent_fileid, name,
-                                 type, mode, uid, gid, prealloc, out));
+                                 type, mode, uid, gid, 0U, prealloc, out));
+}
+
+enum mds_status mds_cat_ns_create_flags(struct mds_catalogue *cat,
+                                        struct mds_cat_txn *txn,
+                                        uint64_t parent_fileid,
+                                        const char *name,
+                                        enum mds_file_type type,
+                                        uint32_t mode,
+                                        uint64_t uid, uint64_t gid,
+                                        uint32_t inode_flags,
+                                        struct ds_prealloc_ctx *prealloc,
+                                        struct mds_inode *out)
+{
+    if (cat == NULL || cat->auth_ops == NULL ||
+        !create_flags_admissible(inode_flags, type)) {
+        return MDS_ERR_INVAL;
+    }
+    return CAT_TIMED(MDS_CATOP_NS_CREATE,
+        cat->auth_ops->ns_create(cat, txn, parent_fileid, name,
+                                 type, mode, uid, gid, inode_flags,
+                                 prealloc, out));
 }
 enum mds_status mds_cat_ns_create_wide(
     struct mds_catalogue *cat,
@@ -368,6 +402,7 @@ enum mds_status mds_cat_ns_create_with_layout(
     uint64_t parent_fileid, const char *name,
     enum mds_file_type type,
     uint32_t mode, uint64_t uid, uint64_t gid,
+    uint32_t inode_flags,
     struct ds_prealloc_ctx *prealloc,
     struct mds_inode *out,
     uint64_t layout_clientid, uint32_t layout_iomode,
@@ -390,7 +425,7 @@ enum mds_status mds_cat_ns_create_with_layout(
         *layout_pop_stripe_unit_out = 0;
     }
     if (cat == NULL || cat->auth_ops == NULL || name == NULL ||
-        out == NULL) {
+        out == NULL || !create_flags_admissible(inode_flags, type)) {
         return MDS_ERR_INVAL;
     }
     if (cat->auth_ops->ns_create_with_layout == NULL) {
@@ -398,7 +433,7 @@ enum mds_status mds_cat_ns_create_with_layout(
     }
     return CAT_TIMED(MDS_CATOP_NS_CREATE,
         cat->auth_ops->ns_create_with_layout(
-            cat, parent_fileid, name, type, mode, uid, gid,
+            cat, parent_fileid, name, type, mode, uid, gid, inode_flags,
             prealloc, out,
             layout_clientid, layout_iomode,
             layout_offset, layout_length,
@@ -1430,6 +1465,30 @@ enum mds_status mds_cat_xattr_exists(struct mds_catalogue *cat,
         return MDS_ERR_NOSUPPORT;
     }
     return cat->auth_ops->xattr_exists(cat, fileid, name);
+}
+
+enum mds_status mds_cat_xattr_insert_if_absent(struct mds_catalogue *cat,
+                                               struct mds_cat_txn *txn,
+                                               uint64_t fileid,
+                                               const char *name,
+                                               const void *val, uint32_t vallen,
+                                               const struct mds_xattr_guard *guard)
+{
+    if (cat == NULL || cat->auth_ops == NULL || name == NULL ||
+        guard == NULL || (vallen > 0 && val == NULL)) {
+        return MDS_ERR_INVAL;
+    }
+    if (cat->auth_ops->xattr_insert_if_absent == NULL) {
+        return MDS_ERR_NOSUPPORT;
+    }
+    return cat->auth_ops->xattr_insert_if_absent(cat, txn, fileid, name,
+                                                 val, vallen, guard);
+}
+
+bool mds_cat_xattr_insert_if_absent_supported(const struct mds_catalogue *cat)
+{
+    return cat != NULL && cat->auth_ops != NULL &&
+           cat->auth_ops->xattr_insert_if_absent != NULL;
 }
 
 /* -----------------------------------------------------------------------

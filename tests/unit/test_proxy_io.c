@@ -715,6 +715,78 @@ static void test_ds_file_fh_lookup(void)
  * main
  * ----------------------------------------------------------------------- */
 
+/* -----------------------------------------------------------------------
+ * Dynamic striping helpers: exclusive create, hard link, truncate-to.
+ * A local directory stands in for the DS mount, so name_to_handle_at
+ * yields a non-NFS handle: the exclusive create then cannot capture a
+ * handle and must clean up after itself (the RPC fallback has no host).
+ * ----------------------------------------------------------------------- */
+
+static void test_proxy_dyn_helpers(void)
+{
+    struct mds_proxy_ctx *proxy = NULL;
+    char *ds_path = make_ds_dir();
+    char path[4096];
+    struct stat st_a;
+    struct stat st_b;
+    uint8_t fh[MDS_NFS_FH_MAX];
+    uint32_t fh_len = sizeof(fh);
+    const uint64_t fileid = 9001;
+
+    ASSERT_EQ(mds_proxy_ctx_create(&proxy), MDS_OK);
+    ASSERT_EQ(mds_proxy_mount_set(proxy, 3, ds_path), MDS_OK);
+
+    /* Unmounted DS ids are NOTFOUND for every helper. */
+    ASSERT_EQ(mds_proxy_create_ds_file_excl_fh(proxy, 7, fileid, 64, 0, fh, &fh_len),
+              MDS_ERR_NOTFOUND);
+    ASSERT_EQ(mds_proxy_link_ds_file(proxy, 7, fileid, 0, 0, fileid, 64, 0),
+              MDS_ERR_NOTFOUND);
+    ASSERT_EQ(mds_proxy_truncate_ds_file_to(proxy, 7, fileid, 0, 0, 10), MDS_ERR_NOTFOUND);
+
+    /* Exclusive create on a local directory: the object is created,
+     * no handle can be captured, so the name is removed again. */
+    fh_len = sizeof(fh);
+    ASSERT_EQ(mds_proxy_create_ds_file_excl_fh(proxy, 3, fileid, 64, 0, fh, &fh_len),
+              MDS_ERR_IO);
+    snprintf(path, sizeof(path), "%s/data/%" PRIu64 "_64_0", ds_path, fileid);
+    ASSERT_TRUE(stat(path, &st_a) != 0);
+
+    /* An existing name is EXISTS and is left untouched. */
+    ASSERT_EQ(mds_proxy_ensure_ds_file(proxy, 3, fileid, 64, 0), MDS_OK);
+    ASSERT_EQ(stat(path, &st_a), 0);
+    fh_len = sizeof(fh);
+    ASSERT_EQ(mds_proxy_create_ds_file_excl_fh(proxy, 3, fileid, 64, 0, fh, &fh_len),
+              MDS_ERR_EXISTS);
+    ASSERT_EQ(stat(path, &st_b), 0);
+    ASSERT_EQ(st_a.st_ino, st_b.st_ino);
+
+    /* Hard link: same inode under the new name; a taken name is EXISTS;
+     * a missing source is NOTFOUND. */
+    ASSERT_EQ(mds_proxy_link_ds_file(proxy, 3, fileid, 64, 0, fileid + 1, 65, 0), MDS_OK);
+    snprintf(path, sizeof(path), "%s/data/%" PRIu64 "_65_0", ds_path, fileid + 1);
+    ASSERT_EQ(stat(path, &st_b), 0);
+    ASSERT_EQ(st_a.st_ino, st_b.st_ino);
+    ASSERT_EQ(st_b.st_nlink, 2U);
+    ASSERT_EQ(mds_proxy_link_ds_file(proxy, 3, fileid, 64, 0, fileid + 1, 65, 0),
+              MDS_ERR_EXISTS);
+    ASSERT_EQ(mds_proxy_link_ds_file(proxy, 3, fileid + 2, 64, 0, fileid + 1, 66, 0),
+              MDS_ERR_NOTFOUND);
+
+    /* Truncate-to grows (sparse) and shrinks exactly. */
+    ASSERT_EQ(mds_proxy_truncate_ds_file_to(proxy, 3, fileid, 64, 0, 3U << 20), MDS_OK);
+    ASSERT_EQ(stat(path, &st_b), 0);
+    ASSERT_EQ((uint64_t)st_b.st_size, 3ULL << 20);
+    ASSERT_EQ(mds_proxy_truncate_ds_file_to(proxy, 3, fileid, 64, 0, 4096), MDS_OK);
+    ASSERT_EQ(stat(path, &st_b), 0);
+    ASSERT_EQ((uint64_t)st_b.st_size, 4096ULL);
+    ASSERT_EQ(mds_proxy_truncate_ds_file_to(proxy, 3, fileid + 5, 64, 0, 1), MDS_ERR_NOTFOUND);
+    ASSERT_EQ(mds_proxy_truncate_ds_file_to(proxy, 3, fileid, 64, 0, UINT64_MAX),
+              MDS_ERR_INVAL);
+
+    mds_proxy_ctx_destroy(proxy);
+    rm_ds_dir(ds_path);
+}
+
 int main(void)
 {
     fprintf(stdout, "Running proxy I/O tests:\n");
@@ -728,6 +800,7 @@ int main(void)
     RUN_TEST(test_proxy_sparse_stripe_addr);
     RUN_TEST(test_proxy_read_sparse_holes);
     RUN_TEST(test_proxy_read_mirror_failover);
+    RUN_TEST(test_proxy_dyn_helpers);
 
     fprintf(stdout, "\n%d/%d tests passed.\n", tests_passed, tests_run);
     return (tests_passed == tests_run) ? 0 : 1;

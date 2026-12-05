@@ -112,6 +112,7 @@
     X(xattr_del,                       true,  true,  true,  true)      \
     X(xattr_list,                      true,  true,  true,  true)      \
     X(xattr_exists,                    true,  true,  true,  true)      \
+    X(xattr_insert_if_absent,          true,  true,  false, false)     \
     X(stripe_map_get,                  true,  true,  true,  true)      \
     X(stripe_map_put,                  true,  true,  true,  true)      \
     X(stripe_map_del,                  true,  true,  true,  true)      \

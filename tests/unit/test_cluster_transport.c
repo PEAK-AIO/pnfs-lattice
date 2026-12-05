@@ -1924,6 +1924,30 @@ static void test_hpc_mode_admin(void)
                   "127.0.0.1", port, "relative", &enabled),
               MDS_ERR_INVAL);
 
+    /* A dynamically striped file (geometry word in its flags) cannot be
+     * switched to HPC-Shared: INVAL, flags untouched.  Disabling on
+     * such a file is a no-op (OK). */
+    {
+        struct mds_inode dyn_file;
+
+        st = mds_cat_ns_create(db, NULL, MDS_FILEID_ROOT, "grown",
+                               MDS_FTYPE_REG, 0644, 0, 0, NULL, &dyn_file);
+        ASSERT_EQ(st, MDS_OK);
+        dyn_file.flags |= MDS_IFLAG_DYN_STRIPE;
+        ASSERT_EQ(mds_cat_ns_setattr(db, NULL, dyn_file.fileid, &dyn_file,
+                                     MDS_ATTR_FLAGS),
+                  MDS_OK);
+        ASSERT_EQ(cluster_transport_request_hpc_mode_set(
+                      "127.0.0.1", port, "/grown", true),
+                  MDS_ERR_INVAL);
+        ASSERT_EQ(mds_cat_ns_getattr(db, dyn_file.fileid, &dyn_file), MDS_OK);
+        ASSERT_TRUE((dyn_file.flags & MDS_IFLAG_HPC_SHARED) == 0U);
+        ASSERT_TRUE((dyn_file.flags & MDS_IFLAG_DYN_STRIPE) != 0U);
+        ASSERT_EQ(cluster_transport_request_hpc_mode_set(
+                      "127.0.0.1", port, "/grown", false),
+                  MDS_OK);
+    }
+
     cached_inode.flags |= MDS_IFLAG_HPC_CREATE_PENDING;
     ASSERT_EQ(mds_cat_ns_setattr(db, NULL, hpc_dir.fileid, &cached_inode,
                                  MDS_ATTR_FLAGS),

@@ -142,11 +142,15 @@ struct mds_catalogue_ops {
  * ----------------------------------------------------------------------- */
 
 struct mds_authority_ops {
-    /* Namespace */
+    /* Namespace.  inode_flags: extra MDS_IFLAG_* bits the backend ORs
+     * into the child's flags inside the create transaction (0 for a
+     * stock create; dynamic striping passes its geometry word).  The
+     * dispatcher only admits MDS_IFLAG_DYN_WORD_MASK bits. */
     enum mds_status (*ns_create)(struct mds_catalogue *cat,
         struct mds_cat_txn *txn, uint64_t parent,
         const char *name, enum mds_file_type type,
         uint32_t mode, uint64_t uid, uint64_t gid,
+        uint32_t inode_flags,
         struct ds_prealloc_ctx *prealloc, struct mds_inode *out);
     enum mds_status (*ns_create_wide)(struct mds_catalogue *cat,
         uint64_t parent, const char *name,
@@ -173,6 +177,7 @@ struct mds_authority_ops {
         uint64_t parent, const char *name,
         enum mds_file_type type,
         uint32_t mode, uint64_t uid, uint64_t gid,
+        uint32_t inode_flags,
         struct ds_prealloc_ctx *prealloc, struct mds_inode *out,
         uint64_t layout_clientid, uint32_t layout_iomode,
         uint64_t layout_offset, uint64_t layout_length,
@@ -381,6 +386,15 @@ struct mds_authority_ops {
         uint64_t fileid, mds_xattr_list_cb cb, void *ctx);
     enum mds_status (*xattr_exists)(struct mds_catalogue *cat,
         uint64_t fileid, const char *name);
+    /* Optional: insert-only xattr write guarded by the owning inode in
+     * one backend transaction (mds_cat_xattr_insert_if_absent).  Leave
+     * NULL when the backend cannot make the insert conditional on both
+     * the row's absence and the inode's state; the dispatcher answers
+     * MDS_ERR_NOSUPPORT and dynamic striping stays off. */
+    enum mds_status (*xattr_insert_if_absent)(struct mds_catalogue *cat,
+        struct mds_cat_txn *txn, uint64_t fileid,
+        const char *name, const void *val, uint32_t vallen,
+        const struct mds_xattr_guard *guard);
 
     /* Stripe maps */
     enum mds_status (*stripe_map_get)(struct mds_catalogue *cat,

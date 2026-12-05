@@ -24,6 +24,7 @@
 #include "io_tracker.h"
 #include "health.h"
 #include "hpc_shared.h"
+#include "dyn_stripe_geom.h"
 
 /* RFC 8276 S8.4: the "user." namespace prefix is NOT transmitted on
  * the wire -- the Linux client strips it before XDR, so SETXATTR /
@@ -45,6 +46,26 @@ static bool hpc_xattr_name_match(const char *name)
 	return strcmp(name, &HPC_SHARED_XATTR_NAME[strlen("user.")]) == 0;
 }
 
+
+/*
+ * Dynamic striping (dyn_stripe.h): the space / copy / seek proxies in
+ * this file address a file through its 1x1 stripe map, which covers
+ * only region 0 of a dynamically striped file.  Until they are taught
+ * the region records they refuse such files with NFS4ERR_NOTSUPP; the
+ * Linux client then falls back to plain READ / WRITE, which op_read /
+ * op_write route through the engine.  A failed inode read answers OK
+ * here: the op's own read reports it.
+ */
+static enum nfs4_status refuse_dyn_striped(struct compound_data *cd,
+					   uint64_t fileid)
+{
+	struct mds_inode inode;
+
+	if (cat_getattr(cd, fileid, &inode) != MDS_OK) {
+		return NFS4_OK;
+	}
+	return dyn_flags_marked(inode.flags) ? NFS4ERR_NOTSUPP : NFS4_OK;
+}
 
 /** ALLOCATE (RFC 7862 S15.1): preallocate space. */
 
@@ -98,6 +119,9 @@ enum nfs4_status op_allocate(struct compound_data *cd,
 	if (inode.type != MDS_FTYPE_REG) {
 		return NFS4ERR_INVAL;
 }
+	if (dyn_flags_marked(inode.flags)) {
+		return NFS4ERR_NOTSUPP;
+	}
 
 	/* Validate stateid. */
 	nst = validate_io_stateid(cd, &a->stateid,
@@ -188,6 +212,9 @@ enum nfs4_status op_deallocate(struct compound_data *cd,
 	if (inode.type != MDS_FTYPE_REG) {
 		return NFS4ERR_INVAL;
 }
+	if (dyn_flags_marked(inode.flags)) {
+		return NFS4ERR_NOTSUPP;
+	}
 
 	/* Validate stateid. */
 	nst = validate_io_stateid(cd, &a->stateid,
@@ -238,6 +265,9 @@ enum nfs4_status op_seek(struct compound_data *cd,
 	if (st != MDS_OK) {
 		return mds_status_to_nfs4(st);
 	}
+	if (dyn_flags_marked(inode.flags)) {
+		return NFS4ERR_NOTSUPP;
+	}
 	st = mds_proxy_seek(cd->proxy, cd->cat, cd->current_fh.fileid,
 			    inode.size,
 			    a->offset, a->what,
@@ -283,6 +313,9 @@ enum nfs4_status op_read_plus(struct compound_data *cd,
 	st = cat_getattr(cd, cd->current_fh.fileid, &inode);
 	if (st != MDS_OK) {
 		return mds_status_to_nfs4(st);
+	}
+	if (dyn_flags_marked(inode.flags)) {
+		return NFS4ERR_NOTSUPP;
 	}
 	if (a->offset >= inode.size) {
 		r->eof = true;
@@ -526,6 +559,14 @@ enum nfs4_status op_copy(struct compound_data *cd,
 		return nst;
 	}
 	nst = require_current_fh(cd);
+	if (nst != NFS4_OK) {
+		return nst;
+	}
+
+	nst = refuse_dyn_striped(cd, cd->saved_fh.fileid);
+	if (nst == NFS4_OK) {
+		nst = refuse_dyn_striped(cd, cd->current_fh.fileid);
+	}
 	if (nst != NFS4_OK) {
 		return nst;
 	}
@@ -795,6 +836,11 @@ enum nfs4_status op_write_same(struct compound_data *cd,
 		return nst;
 }
 
+	nst = refuse_dyn_striped(cd, cd->current_fh.fileid);
+	if (nst != NFS4_OK) {
+		return nst;
+	}
+
 	/* Inline files: promote to DS first. */
 	nst = promote_if_inline(cd);
 	if (nst != NFS4_OK) {
@@ -888,6 +934,10 @@ enum nfs4_status op_clone(struct compound_data *cd,
 	    dst_inode.type != MDS_FTYPE_REG) {
 		return NFS4ERR_INVAL;
 }
+	if (dyn_flags_marked(src_inode.flags) ||
+	    dyn_flags_marked(dst_inode.flags)) {
+		return NFS4ERR_NOTSUPP;
+	}
 
 	/* Validate src stateid (READ on saved FH) and dst (WRITE on current). */
 	if (cd->ot != NULL) {
@@ -996,6 +1046,12 @@ enum nfs4_status op_getxattr(struct compound_data *cd,
 		return NFS4ERR_NOTSUPP;
 	}
 
+	/* Dynamic striping records live in a reserved namespace that is
+	 * invisible to clients. */
+	if (dyn_xattr_name_reserved(a->name)) {
+		return NFS4ERR_NOXATTR;
+	}
+
 	/* Phase B HPC-Shared trigger: synthesize the value rather than
 	 * hitting the xattr table.  See include/hpc_shared.h. */
 	if (hpc_xattr_name_match(a->name)) {
@@ -1065,6 +1121,10 @@ enum nfs4_status op_setxattr(struct compound_data *cd,
 
 	if (a->value_len > MDS_XATTR_VAL_MAX) {
 		return NFS4ERR_XATTR2BIG;
+	}
+	/* The dynamic striping namespace is server-owned. */
+	if (dyn_xattr_name_reserved(a->name)) {
+		return NFS4ERR_ACCESS;
 	}
 
 	/* Read inode for change_info before mutation. */
@@ -1146,6 +1206,12 @@ static int listxattrs_cb(const char *name, size_t name_len, void *arg)
 {
 	struct listxattrs_ctx *ctx = arg;
 	struct nfs4_res_listxattrs *r = ctx->res;
+
+	/* Server-owned dynamic striping records are not listed and do
+	 * not consume a cookie position. */
+	if (name_len >= DYN_XATTR_PREFIX_LEN && dyn_xattr_name_reserved(name)) {
+		return 0;
+	}
 
 	/* Skip entries before the cookie. */
 	if (ctx->index < ctx->skip) {
@@ -1251,6 +1317,9 @@ enum nfs4_status op_removexattr(struct compound_data *cd,
 
 	if (cd->cat == NULL) {
 		return NFS4ERR_NOTSUPP;
+	}
+	if (dyn_xattr_name_reserved(a->name)) {
+		return NFS4ERR_ACCESS;
 	}
 
 	/* Read inode for change_info before mutation. */

@@ -289,9 +289,9 @@ static void fake_dump_after(void)
 /* --- authority slots memdb populates -------------------------------- */
 AUTH_FWD(ns_create,
 	(C, T, uint64_t parent, const char *name, enum mds_file_type type,
-	 uint32_t mode, uint64_t uid, uint64_t gid, struct ds_prealloc_ctx *pa,
-	 struct mds_inode *out),
-	(R, txn, parent, name, type, mode, uid, gid, pa, out))
+	 uint32_t mode, uint64_t uid, uint64_t gid, uint32_t inode_flags,
+	 struct ds_prealloc_ctx *pa, struct mds_inode *out),
+	(R, txn, parent, name, type, mode, uid, gid, inode_flags, pa, out))
 AUTH_FWD(ns_create_wide,
 	(C, uint64_t parent, const char *name, const struct mds_inode *child,
 	 uint32_t sc, uint32_t su, uint32_t mc,
@@ -386,6 +386,10 @@ AUTH_FWD(xattr_list, (C, uint64_t fileid, mds_xattr_list_cb cb, void *ctx),
 	(R, fileid, cb, ctx))
 AUTH_FWD(xattr_exists, (C, uint64_t fileid, const char *name),
 	(R, fileid, name))
+AUTH_FWD(xattr_insert_if_absent,
+	(C, T, uint64_t fileid, const char *name, const void *val, uint32_t vallen,
+	 const struct mds_xattr_guard *guard),
+	(R, txn, fileid, name, val, vallen, guard))
 AUTH_FWD(stripe_map_get,
 	(C, uint64_t fileid, uint32_t *sc, uint32_t *su, uint32_t *mc,
 	 struct mds_ds_map_entry **entries),
@@ -590,10 +594,11 @@ COORD_FWD(slot_get,
 static enum mds_status fake_ns_create_indoubt(
 	struct mds_catalogue *cat, struct mds_cat_txn *txn, uint64_t parent,
 	const char *name, enum mds_file_type type, uint32_t mode, uint64_t uid,
-	uint64_t gid, struct ds_prealloc_ctx *prealloc, struct mds_inode *out)
+	uint64_t gid, uint32_t inode_flags, struct ds_prealloc_ctx *prealloc,
+	struct mds_inode *out)
 {
 	(void)cat; (void)txn; (void)parent; (void)name; (void)mode;
-	(void)uid; (void)gid; (void)out;
+	(void)uid; (void)gid; (void)inode_flags; (void)out;
 	fake_note("ns_create");
 	fake_pop(prealloc, type);
 	return fake_indoubt();
@@ -602,6 +607,7 @@ static enum mds_status fake_ns_create_indoubt(
 static enum mds_status fake_ns_create_with_layout_indoubt(
 	struct mds_catalogue *cat, uint64_t parent, const char *name,
 	enum mds_file_type type, uint32_t mode, uint64_t uid, uint64_t gid,
+	uint32_t inode_flags,
 	struct ds_prealloc_ctx *prealloc, struct mds_inode *out,
 	uint64_t layout_clientid, uint32_t layout_iomode, uint64_t layout_offset,
 	uint64_t layout_length, const struct nfs4_stateid *layout_stateid,
@@ -610,6 +616,7 @@ static enum mds_status fake_ns_create_with_layout_indoubt(
 	uint32_t *layout_pop_stripe_unit_out)
 {
 	(void)cat; (void)parent; (void)name; (void)mode; (void)uid; (void)gid;
+	(void)inode_flags;
 	(void)out; (void)layout_clientid; (void)layout_iomode;
 	(void)layout_offset; (void)layout_length; (void)layout_stateid;
 	(void)layout_mds_id; (void)layout_ok; (void)layout_entry_out;
@@ -763,6 +770,7 @@ static struct mds_catalogue *fake_setup(void)
 	AUTH_INSTALL(inline_del);             AUTH_INSTALL(xattr_get);
 	AUTH_INSTALL(xattr_put);              AUTH_INSTALL(xattr_del);
 	AUTH_INSTALL(xattr_list);             AUTH_INSTALL(xattr_exists);
+	AUTH_INSTALL(xattr_insert_if_absent);
 	AUTH_INSTALL(stripe_map_get);         AUTH_INSTALL(stripe_map_put);
 	AUTH_INSTALL(stripe_map_del);         AUTH_INSTALL(stripe_map_scan);
 	AUTH_INSTALL(ds_get);                 AUTH_INSTALL(ds_put);

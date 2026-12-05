@@ -15,6 +15,7 @@
 
 #include "pnfs_mds.h"
 #include "catalogue_backend_names.h"
+#include "dyn_stripe_geom.h"
 
 /* Maximum config file line length */
 #define CFG_LINE_MAX 512
@@ -183,6 +184,274 @@ static char *strip_whitespace(char *s)
         *end-- = '\0';
 }
     return s;
+}
+
+/* Parse "a/b/c/d" into four unsigned values. */
+static bool parse_four(const char *val, unsigned long out[4])
+{
+    char buf[64];
+    char *save = NULL;
+    const char *tok;
+    int n = 0;
+
+    if (val == NULL || strlen(val) >= sizeof(buf)) {
+        return false;
+    }
+    (void)snprintf(buf, sizeof(buf), "%s", val);
+    tok = strtok_r(buf, "/", &save);
+    while (tok != NULL && n < 4) {
+        char *end = NULL;
+
+        out[n] = strtoul(tok, &end, 10);
+        if (end == tok || *end != '\0') {
+            return false;
+        }
+        n++;
+        tok = strtok_r(NULL, "/", &save);
+    }
+    return n == 4 && tok == NULL;
+}
+
+static bool parse_bool(const char *val)
+{
+    return strcmp(val, "true") == 0 || strcmp(val, "1") == 0;
+}
+
+static bool parse_u32_range(const char *val, unsigned long lo,
+                            unsigned long hi, uint32_t *out)
+{
+    char *end = NULL;
+    unsigned long v = strtoul(val, &end, 10);
+
+    if (end == val || *end != '\0' || v < lo || v > hi) {
+        return false;
+    }
+    *out = (uint32_t)v;
+    return true;
+}
+
+static bool parse_u64_bytes(const char *val, uint64_t *out)
+{
+    char *end = NULL;
+    unsigned long long v = strtoull(val, &end, 10);
+
+    if (end == val || *end != '\0') {
+        return false;
+    }
+    *out = (uint64_t)v;
+    return true;
+}
+
+/* Keyword-valued dyn_stripe keys. */
+struct dyn_cfg_word {
+    const char *sub;
+    const char *word;
+    uint32_t    value;
+};
+
+static const struct dyn_cfg_word dyn_cfg_words[] = {
+    { "trigger", "hint",      DYN_TRIGGER_HINT },
+    { "trigger", "off",       DYN_TRIGGER_OFF },
+    { "ahead",   "preclaim",  DYN_AHEAD_PRECLAIM },
+    { "ahead",   "off",       DYN_AHEAD_OFF },
+    { "stream",  "off",       DYN_STREAM_OFF },
+    { "stream",  "two",       DYN_STREAM_TWO },
+    { "stream",  "remaining", DYN_STREAM_REMAINING },
+};
+
+/* Bounded unsigned dyn_stripe keys. */
+struct dyn_cfg_u32 {
+    const char   *sub;
+    unsigned long lo;
+    unsigned long hi;
+    size_t        offset;      /**< of the uint32_t inside mds_config */
+};
+
+static const struct dyn_cfg_u32 dyn_cfg_u32s[] = {
+    { "unit_bytes", 4096UL, 1UL << 31,
+      offsetof(struct mds_config, dyn_stripe.unit_bytes) },
+    { "schedule_code", DYN_SCHED_CODE_MIN, DYN_SCHED_CODE_MAX,
+      offsetof(struct mds_config, dyn_stripe.schedule_code) },
+    { "ahead_wait_ms", 0, 1000,
+      offsetof(struct mds_config, dyn_stripe.ahead_wait_ms) },
+    { "ahead_workers", 1, 8,
+      offsetof(struct mds_config, dyn_stripe.ahead_workers) },
+    { "stream_parallelism", 1, 16,
+      offsetof(struct mds_config, dyn_stripe.stream_parallelism) },
+    { "pool_depth", 0, 1024,
+      offsetof(struct mds_config, dyn_stripe.pool_depth) },
+    { "pool_batch", 1, 16,
+      offsetof(struct mds_config, dyn_stripe.pool_batch) },
+    { "layout_recent_ttl_ms", 0, 60000,
+      offsetof(struct mds_config, dyn_stripe.layout_recent_ttl_ms) },
+    { "scrub_interval_sec", 60, 86400UL * 30,
+      offsetof(struct mds_config, dyn_stripe.scrub_interval_sec) },
+    { "scrub_grace_sec", 0, 86400UL * 30,
+      offsetof(struct mds_config, dyn_stripe.scrub_grace_sec) },
+};
+
+static bool dyn_cfg_parse_word(struct mds_config *cfg, const char *sub,
+                               const char *val, bool *handled)
+{
+    size_t i;
+
+    *handled = false;
+    for (i = 0; i < sizeof(dyn_cfg_words) / sizeof(dyn_cfg_words[0]); i++) {
+        const struct dyn_cfg_word *w = &dyn_cfg_words[i];
+
+        if (strcmp(sub, w->sub) != 0) {
+            continue;
+        }
+        *handled = true;
+        if (strcmp(val, w->word) == 0) {
+            if (strcmp(sub, "trigger") == 0) {
+                cfg->dyn_stripe.trigger = w->value;
+            } else if (strcmp(sub, "ahead") == 0) {
+                cfg->dyn_stripe.ahead = w->value;
+            } else {
+                cfg->dyn_stripe.stream = w->value;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool dyn_cfg_parse_u32(struct mds_config *cfg, const char *sub,
+                              const char *val, bool *handled)
+{
+    size_t i;
+
+    *handled = false;
+    for (i = 0; i < sizeof(dyn_cfg_u32s) / sizeof(dyn_cfg_u32s[0]); i++) {
+        const struct dyn_cfg_u32 *k = &dyn_cfg_u32s[i];
+
+        if (strcmp(sub, k->sub) == 0) {
+            uint32_t *field = (uint32_t *)((uint8_t *)cfg + k->offset);
+
+            *handled = true;
+            return parse_u32_range(val, k->lo, k->hi, field);
+        }
+    }
+    return false;
+}
+
+/*
+ * One dyn_stripe_<sub> key.  Range checks only; the combination of
+ * the keys is validated by config_validate_dyn_stripe() after the
+ * file has been read.  @return false for an unknown sub-key or a
+ * malformed / out-of-range value (the caller reports and fails).
+ */
+static bool config_parse_dyn_stripe(struct mds_config *cfg, const char *sub,
+                                    const char *val)
+{
+    bool handled = false;
+    bool ok;
+
+    if (strcmp(sub, "enabled") == 0) {
+        cfg->dyn_stripe.enabled = parse_bool(val);
+        return true;
+    }
+    if (strcmp(sub, "scrub_enabled") == 0) {
+        cfg->dyn_stripe.scrub_enabled = parse_bool(val);
+        return true;
+    }
+    if (strcmp(sub, "threshold_bytes") == 0) {
+        return parse_u64_bytes(val, &cfg->dyn_stripe.threshold_bytes);
+    }
+    if (strcmp(sub, "hint_bytes") == 0) {
+        return parse_u64_bytes(val, &cfg->dyn_stripe.hint_bytes);
+    }
+    if (strcmp(sub, "lead_bytes") == 0) {
+        return parse_u64_bytes(val, &cfg->dyn_stripe.lead_bytes);
+    }
+    if (strcmp(sub, "schedule") == 0) {
+        unsigned long four[4] = {0, 0, 0, 0};
+
+        if (!parse_four(val, four) || four[0] > UINT32_MAX ||
+            four[1] > UINT32_MAX || four[2] > UINT32_MAX || four[3] > UINT32_MAX) {
+            return false;
+        }
+        cfg->dyn_stripe.sched_first_width = (uint32_t)four[0];
+        cfg->dyn_stripe.sched_increment = (uint32_t)four[1];
+        cfg->dyn_stripe.sched_max_width = (uint32_t)four[2];
+        cfg->dyn_stripe.sched_cycles = (uint32_t)four[3];
+        return true;
+    }
+    ok = dyn_cfg_parse_word(cfg, sub, val, &handled);
+    if (handled) {
+        return ok;
+    }
+    ok = dyn_cfg_parse_u32(cfg, sub, val, &handled);
+    return handled && ok;
+}
+
+/*
+ * The dynamic striping block must describe a geometry the engine can
+ * encode: T and U powers of two in range with U <= T, a valid
+ * schedule, hint below T and lead both multiples of U (a lead that is
+ * not a multiple of U would start a grant off the stripe grid).
+ * Checked whether or not the feature is enabled, so a typo is found
+ * before the switch is thrown.
+ */
+static bool config_validate_dyn_stripe(const struct mds_config *cfg)
+{
+    struct dyn_schedule sched;
+    uint32_t word = 0;
+    const uint64_t unit = cfg->dyn_stripe.unit_bytes;
+
+    sched.first_width = cfg->dyn_stripe.sched_first_width;
+    sched.increment = cfg->dyn_stripe.sched_increment;
+    sched.max_width = cfg->dyn_stripe.sched_max_width;
+    sched.cycles = cfg->dyn_stripe.sched_cycles;
+    if (!dyn_schedule_valid(&sched)) {
+        (void)fprintf(stderr, "ERROR: dyn_stripe_schedule invalid "
+                      "(first/increment/max/cycles = %u/%u/%u/%u)\n",
+                      (unsigned)sched.first_width, (unsigned)sched.increment,
+                      (unsigned)sched.max_width, (unsigned)sched.cycles);
+        return false;
+    }
+    if (!dyn_word_encode(cfg->dyn_stripe.threshold_bytes,
+                         cfg->dyn_stripe.unit_bytes,
+                         cfg->dyn_stripe.schedule_code, &word)) {
+        (void)fprintf(stderr, "ERROR: dyn_stripe_threshold_bytes / "
+                      "unit_bytes / schedule_code do not encode (powers of "
+                      "two, 64 KiB <= T, 4 KiB <= U <= T, code 1..31)\n");
+        return false;
+    }
+    if (cfg->dyn_stripe.hint_bytes != 0 &&
+        (cfg->dyn_stripe.hint_bytes % unit != 0 ||
+         cfg->dyn_stripe.hint_bytes >= cfg->dyn_stripe.threshold_bytes)) {
+        (void)fprintf(stderr, "ERROR: dyn_stripe_hint_bytes must be 0 or a "
+                      "multiple of the unit below the threshold\n");
+        return false;
+    }
+    if (cfg->dyn_stripe.lead_bytes % unit != 0) {
+        (void)fprintf(stderr, "ERROR: dyn_stripe_lead_bytes must be 0 or a "
+                      "multiple of the unit\n");
+        return false;
+    }
+    if (cfg->dyn_stripe.enabled && cfg->dyn_stripe.sched_max_width > 1 &&
+        cfg->hpc_xdr_form == MDS_HPC_XDR_FORM_LEGACY) {
+        (void)fprintf(stderr, "WARN: dyn_stripe_enabled with "
+                      "hpc_xdr_form=legacy: grown regions always use the "
+                      "striped form (Linux 6.18+ clients)\n");
+    }
+    /* The Linux flex-files client hard-codes a 4 KiB LAYOUTGET reply
+     * and never retries NFS4ERR_TOOSMALL, which would permanently
+     * send a file's I/O through the MDS.  One ff_data_server4 costs up
+     * to ~116 bytes with a 40-byte handle; 32 slots leave room for
+     * handles up to 64 bytes.  Refuse wider schedules while enabled. */
+    if (cfg->dyn_stripe.enabled &&
+        cfg->dyn_stripe.sched_max_width > DYN_MAX_WIDTH_LINUX_4K) {
+        (void)fprintf(stderr, "ERROR: dyn_stripe_schedule max width %u "
+                      "exceeds %u, the most a 4 KiB LAYOUTGET reply "
+                      "(Linux client limit) can carry\n",
+                      (unsigned)cfg->dyn_stripe.sched_max_width,
+                      (unsigned)DYN_MAX_WIDTH_LINUX_4K);
+        return false;
+    }
+    return true;
 }
 
 /* NOLINTNEXTLINE(readability-function-cognitive-complexity) */
@@ -388,6 +657,35 @@ enum mds_status mds_config_load(const char *path, struct mds_config *cfg)
     /* New-file LAYOUTGET fast path (Wave 3, T3.1).  Default off so a
      * fresh upgrade reproduces today's conflict-recall behaviour. */
     cfg->layoutget_newfile_fastpath = false;
+
+    /* Dynamic striping: off; the other defaults are the LAB4 QA
+     * profile the PMDS s6c campaign was tested with. */
+    cfg->dyn_stripe.enabled = false;
+    cfg->dyn_stripe.threshold_bytes = 8ULL << 20;
+    cfg->dyn_stripe.unit_bytes = 1U << 20;
+    cfg->dyn_stripe.sched_first_width = 4;
+    cfg->dyn_stripe.sched_increment = 4;
+    cfg->dyn_stripe.sched_max_width = 16;
+    cfg->dyn_stripe.sched_cycles = 8;
+    cfg->dyn_stripe.schedule_code = 7;
+    cfg->dyn_stripe.hint_bytes = 1U << 20;
+    cfg->dyn_stripe.lead_bytes = 16ULL << 20;
+    cfg->dyn_stripe.trigger = DYN_TRIGGER_HINT;
+    cfg->dyn_stripe.ahead = DYN_AHEAD_PRECLAIM;
+    cfg->dyn_stripe.ahead_wait_ms = 200;
+    cfg->dyn_stripe.ahead_workers = 4;
+    cfg->dyn_stripe.stream = DYN_STREAM_TWO;
+    cfg->dyn_stripe.stream_parallelism = 12;
+    cfg->dyn_stripe.pool_depth = 0;
+    cfg->dyn_stripe.pool_batch = 4;
+    /* Below the Linux client's first NFS4ERR_DELAY retry (100 ms): a
+     * duplicate LAYOUTGET answered DELAY is retried as the same RPC, and
+     * a window longer than the retry interval makes the retries back off
+     * exponentially (measured 257 s for 32 readers with 1000 ms). */
+    cfg->dyn_stripe.layout_recent_ttl_ms = 100;
+    cfg->dyn_stripe.scrub_enabled = false;
+    cfg->dyn_stripe.scrub_interval_sec = 3600;
+    cfg->dyn_stripe.scrub_grace_sec = 600;
 
     /* Stripe lease duration (default 30s). */
     cfg->stripe_lease_duration_ms = 30000;
@@ -1011,6 +1309,13 @@ enum mds_status mds_config_load(const char *path, struct mds_config *cfg)
         } else if (strcmp(key, "layoutget_newfile_fastpath") == 0) {
             cfg->layoutget_newfile_fastpath =
                 (strcmp(val, "true") == 0 || strcmp(val, "1") == 0);
+        } else if (strncmp(key, "dyn_stripe_", 11) == 0) {
+            if (!config_parse_dyn_stripe(cfg, key + 11, val)) {
+                (void)fprintf(stderr,
+                    "ERROR: %s='%s' invalid\n", key, val);
+                (void)fclose(fp);
+                return MDS_ERR_INVAL;
+            }
         } else if (strcmp(key, "hpc_xdr_form") == 0) {
             /*
              * Three string tokens map to the three enum values.
@@ -1594,6 +1899,12 @@ enum mds_status mds_config_load(const char *path, struct mds_config *cfg)
             return MDS_ERR_INVAL;
         }
         cfg->ds_synth_secret_len = (uint32_t)sizeof(cfg->ds_synth_secret);
+    }
+
+    /* Validate the dynamic striping block as a whole (the keys are
+     * accepted one by one above; their combination is checked here). */
+    if (!config_validate_dyn_stripe(cfg)) {
+        return MDS_ERR_INVAL;
     }
 
     /* Auto-size prealloc_pool_size based on ds_count, but only if

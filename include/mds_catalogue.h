@@ -378,6 +378,24 @@ enum mds_status mds_cat_ns_create(struct mds_catalogue *cat,
 				  uint64_t uid, uint64_t gid,
 				  struct ds_prealloc_ctx *prealloc,
 				  struct mds_inode *out);
+
+/**
+ * mds_cat_ns_create with extra inode flag bits committed in the same
+ * create transaction.  Only MDS_IFLAG_DYN_WORD_MASK bits (the dynamic
+ * striping geometry word) are admitted, and only for regular files;
+ * anything else is MDS_ERR_INVAL before the backend is called.  With
+ * @p inode_flags == 0 this is exactly mds_cat_ns_create.
+ */
+enum mds_status mds_cat_ns_create_flags(struct mds_catalogue *cat,
+					struct mds_cat_txn *txn,
+					uint64_t parent_fileid,
+					const char *name,
+					enum mds_file_type type,
+					uint32_t mode,
+					uint64_t uid, uint64_t gid,
+					uint32_t inode_flags,
+					struct ds_prealloc_ctx *prealloc,
+					struct mds_inode *out);
 /**
  * Atomically create a preallocated wide regular file.
  *
@@ -434,6 +452,9 @@ enum mds_status mds_cat_ns_create_wide(
  * @param[out] layout_pop_stripe_unit_out  Optional.  Stripe unit of
  *   that pop, exactly as persisted in the stripe-map header; 0 when no
  *   pop happened.  Doubles as the "a pop happened" indicator.
+ * @param inode_flags  Extra inode flag bits committed with the create
+ *   (MDS_IFLAG_DYN_WORD_MASK bits only, regular files only; 0 = none),
+ *   as for mds_cat_ns_create_flags.
  * @return MDS_OK, MDS_ERR_EXISTS on name collision, MDS_ERR_NOSUPPORT
  *   when the backend has no fused path (callers fall back to
  *   mds_cat_ns_create; see mds_cat_ns_create_with_layout_supported),
@@ -444,6 +465,7 @@ enum mds_status mds_cat_ns_create_with_layout(
 	uint64_t parent_fileid, const char *name,
 	enum mds_file_type type,
 	uint32_t mode, uint64_t uid, uint64_t gid,
+	uint32_t inode_flags,
 	struct ds_prealloc_ctx *prealloc,
 	struct mds_inode *out,
 	uint64_t layout_clientid, uint32_t layout_iomode,
@@ -784,6 +806,46 @@ enum mds_status mds_cat_xattr_list(struct mds_catalogue *cat,
 enum mds_status mds_cat_xattr_exists(struct mds_catalogue *cat,
 				     uint64_t fileid,
 				     const char *name);
+
+/*
+ * Guard the owning inode must satisfy for mds_cat_xattr_insert_if_absent:
+ * its type must equal required_type (0 = any type), every bit of
+ * required_flags must be set and no bit of forbidden_flags may be set.
+ * A missing inode never satisfies the guard.
+ */
+struct mds_xattr_guard {
+	uint8_t  required_type;
+	uint32_t required_flags;
+	uint32_t forbidden_flags;
+};
+
+/**
+ * Insert an xattr row only when no row of that name exists, in one
+ * backend transaction that also reads the owning inode under a shared
+ * lock and checks @a guard.  The row is never overwritten and the
+ * inode is not modified (no ctime/change touch: the rows this exists
+ * for are server-internal and hidden from clients).
+ *
+ * This is the publication primitive of dynamic striping: whoever
+ * inserts first owns the region, a loser sees EXISTS and adopts the
+ * stored row, and a file that has started deletion cannot gain a row.
+ *
+ * @return MDS_OK inserted; MDS_ERR_EXISTS a row exists (nothing
+ *         written -- read it back and compare); MDS_ERR_STALE the
+ *         guard failed or the inode is missing (nothing written);
+ *         MDS_ERR_INDOUBT the commit outcome is unknown (re-send the
+ *         identical row: EXISTS then means it landed); MDS_ERR_IO;
+ *         MDS_ERR_NOSUPPORT when the backend has no slot (feature off).
+ */
+enum mds_status mds_cat_xattr_insert_if_absent(struct mds_catalogue *cat,
+					       struct mds_cat_txn *txn,
+					       uint64_t fileid,
+					       const char *name,
+					       const void *val, uint32_t vallen,
+					       const struct mds_xattr_guard *guard);
+
+/** True when the backend populates the insert-if-absent slot. */
+bool mds_cat_xattr_insert_if_absent_supported(const struct mds_catalogue *cat);
 
 /* -----------------------------------------------------------------------
  * Catalogue data -- Stripe maps

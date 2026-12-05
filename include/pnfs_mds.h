@@ -255,6 +255,16 @@ enum cluster_mode {
  */
 #define MDS_IFLAG_UNLINK_ORPHAN (1U << 7)
 
+/*
+ * Dynamic (progressive) striping geometry word, bits 13..28: bit 13 is
+ * the marker, bits 14..28 encode the threshold, stripe unit and schedule
+ * code (dyn_stripe_geom.h).  Written by the CREATE transaction only and
+ * never changed afterwards; a binary that does not know the word must
+ * refuse to serve the file (it would otherwise treat it as 1x1).
+ */
+#define MDS_IFLAG_DYN_STRIPE (1U << 13)
+#define MDS_IFLAG_DYN_WORD_MASK 0x1FFFE000U
+
 /* One durable pending-remove manifest row (delete-at-ack). */
 struct mds_remove_pending_entry {
 	uint64_t remove_seq;        /**< Monotonic PK (per-MDS local minting). */
@@ -672,6 +682,21 @@ enum mds_hpc_xdr_form {
     MDS_HPC_XDR_FORM_STRIPED = 2,
 };
 
+/* Dynamic striping background-growth modes (dyn_stripe.h). */
+enum dyn_trigger_mode {
+    DYN_TRIGGER_HINT = 0,   /**< the RW [H, T) grant queues region 1 */
+    DYN_TRIGGER_OFF  = 1,
+};
+enum dyn_ahead_mode {
+    DYN_AHEAD_PRECLAIM = 0, /**< background publishes the next record */
+    DYN_AHEAD_OFF      = 1,
+};
+enum dyn_stream_mode {
+    DYN_STREAM_OFF       = 0,
+    DYN_STREAM_TWO       = 1, /**< escalated file keeps two regions ahead */
+    DYN_STREAM_REMAINING = 2, /**< every remaining region at escalation */
+};
+
 /* -----------------------------------------------------------------------
  * Configuration
  * ----------------------------------------------------------------------- */
@@ -1069,6 +1094,59 @@ struct mds_config {
      * scan + recall behaviour regardless of this switch.
      * INI key: layoutget_newfile_fastpath = true|false. */
     bool layoutget_newfile_fastpath;                       /**< Default false. */
+
+    /*
+     * Dynamic (progressive) striping -- dyn_stripe_geom.h / dyn_stripe.h.
+     * Off by default.  All keys share the dyn_stripe_ prefix:
+     *   enabled               master switch (false)
+     *   threshold_bytes       T, power of two >= unit (8 MiB)
+     *   unit_bytes            U, power of two >= 4 KiB (1 MiB)
+     *   schedule              "first/increment/max/cycles" (4/4/16/8)
+     *   schedule_code         1..31 naming the schedule cluster-wide (7)
+     *   hint_bytes            H: region-0 split that queues region 1
+     *                         (0 = off; multiple of U below T)
+     *   lead_bytes            L: tail of a bounded region whose grant
+     *                         queues the next region (0 = off; multiple
+     *                         of U)
+     *   trigger               hint | off           (hint)
+     *   ahead                 preclaim | off       (preclaim)
+     *   ahead_wait_ms         foreground wait for a running job (200)
+     *   ahead_workers         1..8 background workers (4)
+     *   stream                off | two | remaining (two)
+     *   stream_parallelism    1..16 concurrent binds of one job (12)
+     *   pool_depth            standing prepared objects (0 = pool off)
+     *   pool_batch            objects per pool batch, 1..16 (4)
+     *   layout_recent_ttl_ms  duplicate-grant guard window (100; keep it
+     *                         below the Linux client's 100 ms first
+     *                         NFS4ERR_DELAY retry)
+     *   scrub_enabled         private-object scrub (false)
+     *   scrub_interval_sec    scrub period (3600)
+     *   scrub_grace_sec       minimum object age before reclaim (600)
+     */
+    struct {
+        bool     enabled;
+        uint64_t threshold_bytes;
+        uint32_t unit_bytes;
+        uint32_t sched_first_width;
+        uint32_t sched_increment;
+        uint32_t sched_max_width;
+        uint32_t sched_cycles;
+        uint32_t schedule_code;
+        uint64_t hint_bytes;
+        uint64_t lead_bytes;
+        uint32_t trigger;            /**< enum dyn_trigger_mode */
+        uint32_t ahead;              /**< enum dyn_ahead_mode */
+        uint32_t ahead_wait_ms;
+        uint32_t ahead_workers;
+        uint32_t stream;             /**< enum dyn_stream_mode */
+        uint32_t stream_parallelism;
+        uint32_t pool_depth;
+        uint32_t pool_batch;
+        uint32_t layout_recent_ttl_ms;
+        bool     scrub_enabled;
+        uint32_t scrub_interval_sec;
+        uint32_t scrub_grace_sec;
+    } dyn_stripe;
 
     /* Transient protocol state caching.
      * When true, open_state and layout_state NDB persistence is

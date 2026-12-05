@@ -1739,6 +1739,119 @@ static void test_namespace_semantics(void)
 }
 
 /* -----------------------------------------------------------------------
+ * 11b. Guarded insert-if-absent xattr (dynamic striping publication)
+ * ----------------------------------------------------------------------- */
+
+static void test_xattr_insert_if_absent(void)
+{
+    struct mds_catalogue *cat = catalogue_memdb_open();
+    struct mds_inode f;
+    struct mds_inode d;
+    struct mds_inode got;
+    struct mds_inode attrs;
+    struct mds_xattr_guard guard;
+    void *val = NULL;
+    uint32_t vallen = 0;
+
+    ASSERT_TRUE(cat != NULL);
+    ASSERT_TRUE(mds_cat_xattr_insert_if_absent_supported(cat));
+    ASSERT_EQ(mds_cat_ns_create(cat, NULL, MDS_FILEID_ROOT, "f", MDS_FTYPE_REG, 0644,
+                                0, 0, NULL, &f), MDS_OK);
+    ASSERT_EQ(mds_cat_ns_create(cat, NULL, MDS_FILEID_ROOT, "d", MDS_FTYPE_DIR, 0755,
+                                0, 0, NULL, &d), MDS_OK);
+    memset(&guard, 0, sizeof(guard));
+    guard.required_type = (uint8_t)MDS_FTYPE_REG;
+    guard.forbidden_flags = MDS_IFLAG_DELETE_PENDING;
+
+    /* First insert wins; the second sees EXISTS and the stored value is
+     * the winner's; the inode's change counter is untouched. */
+    ASSERT_EQ(mds_cat_ns_getattr(cat, f.fileid, &got), MDS_OK);
+    ASSERT_EQ(mds_cat_xattr_insert_if_absent(cat, NULL, f.fileid, "system.x.p1",
+                                             "one", 3, &guard), MDS_OK);
+    ASSERT_EQ(mds_cat_xattr_insert_if_absent(cat, NULL, f.fileid, "system.x.p1",
+                                             "two", 3, &guard), MDS_ERR_EXISTS);
+    ASSERT_EQ(mds_cat_xattr_get(cat, f.fileid, "system.x.p1", &val, &vallen), MDS_OK);
+    ASSERT_EQ(vallen, 3U);
+    ASSERT_EQ(memcmp(val, "one", 3), 0);
+    free(val);
+    ASSERT_EQ(mds_cat_ns_getattr(cat, f.fileid, &f), MDS_OK);
+    ASSERT_EQ(f.change, got.change);
+
+    /* Guard failures write nothing: wrong type, missing inode, a
+     * required bit absent, a forbidden bit present. */
+    ASSERT_EQ(mds_cat_xattr_insert_if_absent(cat, NULL, d.fileid, "system.x.p1",
+                                             "one", 3, &guard), MDS_ERR_STALE);
+    ASSERT_EQ(mds_cat_xattr_exists(cat, d.fileid, "system.x.p1"), MDS_ERR_NOTFOUND);
+    ASSERT_EQ(mds_cat_xattr_insert_if_absent(cat, NULL, 424242, "system.x.p1",
+                                             "one", 3, &guard), MDS_ERR_STALE);
+    guard.required_flags = MDS_IFLAG_DYN_STRIPE;
+    ASSERT_EQ(mds_cat_xattr_insert_if_absent(cat, NULL, f.fileid, "system.x.p2",
+                                             "one", 3, &guard), MDS_ERR_STALE);
+    ASSERT_EQ(mds_cat_xattr_exists(cat, f.fileid, "system.x.p2"), MDS_ERR_NOTFOUND);
+    memset(&attrs, 0, sizeof(attrs));
+    attrs.flags = f.flags | MDS_IFLAG_DYN_STRIPE;
+    ASSERT_EQ(mds_cat_ns_setattr(cat, NULL, f.fileid, &attrs, MDS_ATTR_FLAGS), MDS_OK);
+    ASSERT_EQ(mds_cat_xattr_insert_if_absent(cat, NULL, f.fileid, "system.x.p2",
+                                             "one", 3, &guard), MDS_OK);
+    attrs.flags |= MDS_IFLAG_DELETE_PENDING;
+    ASSERT_EQ(mds_cat_ns_setattr(cat, NULL, f.fileid, &attrs, MDS_ATTR_FLAGS), MDS_OK);
+    ASSERT_EQ(mds_cat_xattr_insert_if_absent(cat, NULL, f.fileid, "system.x.p3",
+                                             "one", 3, &guard), MDS_ERR_STALE);
+    ASSERT_EQ(mds_cat_xattr_exists(cat, f.fileid, "system.x.p3"), MDS_ERR_NOTFOUND);
+
+    /* An empty value is a legal row; bad arguments are INVAL. */
+    guard.required_flags = 0;
+    guard.forbidden_flags = 0;
+    ASSERT_EQ(mds_cat_xattr_insert_if_absent(cat, NULL, f.fileid, "system.x.e",
+                                             NULL, 0, &guard), MDS_OK);
+    ASSERT_EQ(mds_cat_xattr_exists(cat, f.fileid, "system.x.e"), MDS_OK);
+    ASSERT_EQ(mds_cat_xattr_insert_if_absent(cat, NULL, f.fileid, NULL, "v", 1,
+                                             &guard), MDS_ERR_INVAL);
+    ASSERT_EQ(mds_cat_xattr_insert_if_absent(cat, NULL, f.fileid, "system.x.n",
+                                             NULL, 1, &guard), MDS_ERR_INVAL);
+    ASSERT_EQ(mds_cat_xattr_insert_if_absent(cat, NULL, f.fileid, "system.x.n",
+                                             "v", 1, NULL), MDS_ERR_INVAL);
+    mds_catalogue_close(cat);
+}
+
+/* -----------------------------------------------------------------------
+ * 11c. Create-time inode flags (the dynamic striping geometry word)
+ * ----------------------------------------------------------------------- */
+
+static void test_ns_create_flags(void)
+{
+    struct mds_catalogue *cat = catalogue_memdb_open();
+    struct mds_inode f;
+    struct mds_inode got;
+    const uint32_t word = MDS_IFLAG_DYN_STRIPE | (5U << 14) | (3U << 19) | (7U << 24);
+
+    ASSERT_TRUE(cat != NULL);
+    /* The word is committed with the create and survives a re-read. */
+    ASSERT_EQ(mds_cat_ns_create_flags(cat, NULL, MDS_FILEID_ROOT, "w", MDS_FTYPE_REG,
+                                      0644, 0, 0, word, NULL, &f), MDS_OK);
+    ASSERT_EQ(f.flags & MDS_IFLAG_DYN_WORD_MASK, word);
+    ASSERT_EQ(mds_cat_ns_getattr(cat, f.fileid, &got), MDS_OK);
+    ASSERT_EQ(got.flags & MDS_IFLAG_DYN_WORD_MASK, word);
+    ASSERT_TRUE((got.flags & MDS_IFLAG_INLINE) != 0);   /* stock bits intact */
+    /* Zero flags is the stock create. */
+    ASSERT_EQ(mds_cat_ns_create_flags(cat, NULL, MDS_FILEID_ROOT, "z", MDS_FTYPE_REG,
+                                      0644, 0, 0, 0, NULL, &f), MDS_OK);
+    ASSERT_EQ(f.flags & MDS_IFLAG_DYN_WORD_MASK, 0U);
+    /* Bits outside the word, a word without its marker, or a directory
+     * are refused before the backend is called. */
+    ASSERT_EQ(mds_cat_ns_create_flags(cat, NULL, MDS_FILEID_ROOT, "x", MDS_FTYPE_REG,
+                                      0644, 0, 0, MDS_IFLAG_HPC_SHARED, NULL, &f),
+              MDS_ERR_INVAL);
+    ASSERT_EQ(mds_cat_ns_create_flags(cat, NULL, MDS_FILEID_ROOT, "x", MDS_FTYPE_REG,
+                                      0644, 0, 0, word & ~MDS_IFLAG_DYN_STRIPE, NULL,
+                                      &f), MDS_ERR_INVAL);
+    ASSERT_EQ(mds_cat_ns_create_flags(cat, NULL, MDS_FILEID_ROOT, "x", MDS_FTYPE_DIR,
+                                      0755, 0, 0, word, NULL, &f), MDS_ERR_INVAL);
+    ASSERT_EQ(mds_cat_ns_lookup(cat, MDS_FILEID_ROOT, "x", &got), MDS_ERR_NOTFOUND);
+    mds_catalogue_close(cat);
+}
+
+/* -----------------------------------------------------------------------
  * 12. GC queue order and the fused remove
  * ----------------------------------------------------------------------- */
 
@@ -1863,6 +1976,8 @@ int main(void)
     RUN_TEST(test_cluster_registry_contract);
     RUN_TEST(test_coordination_tables_round_trip);
     RUN_TEST(test_namespace_semantics);
+    RUN_TEST(test_xattr_insert_if_absent);
+    RUN_TEST(test_ns_create_flags);
     RUN_TEST(test_gc_queue_and_fused_remove);
     RUN_TEST(test_nlink_adjust_saturates);
 

@@ -884,7 +884,7 @@ static enum mds_status mem_dirent_name_for_child(
 static enum mds_status mem_ns_create(struct mds_catalogue *cat,
     struct mds_cat_txn *txn, uint64_t parent,
     const char *name, enum mds_file_type type,
-    uint32_t mode, uint64_t uid, uint64_t gid,
+    uint32_t mode, uint64_t uid, uint64_t gid, uint32_t inode_flags,
     struct ds_prealloc_ctx *prealloc, struct mds_inode *out)
 {
     struct memdb *m = memdb_of(cat);
@@ -936,7 +936,7 @@ static enum mds_status mem_ns_create(struct mds_catalogue *cat,
     child.generation = 1;
     child.parent_fileid = parent;
     if (type == MDS_FTYPE_REG) {
-        child.flags = MDS_IFLAG_INLINE;
+        child.flags = MDS_IFLAG_INLINE | inode_flags;
     }
 
     memdb_inode_store(&m->inodes[iidx], &child);
@@ -2206,6 +2206,76 @@ static enum mds_status mem_xattr_put(struct mds_catalogue *cat,
     m->xattrs[idx].vallen = vallen;
     m->xattrs[idx].used = true;
     memdb_inode_touch_locked(m, fileid);
+    memdb_unlock(m);
+    return MDS_OK;
+}
+
+/* Insert-only xattr write guarded by the owning inode, under the one
+ * store lock (so the inode check, the absence check and the insert are
+ * one atomic step, as the RonDB transaction makes them).  The inode is
+ * deliberately not touched: these rows are server-internal. */
+static enum mds_status mem_xattr_insert_if_absent(struct mds_catalogue *cat,
+    struct mds_cat_txn *txn, uint64_t fileid,
+    const char *name, const void *val, uint32_t vallen,
+    const struct mds_xattr_guard *guard)
+{
+    struct memdb *m = memdb_of(cat);
+    uint8_t *copy = NULL;
+    const struct mds_inode *ino;
+    int idx;
+    int free_idx = -1;
+
+    (void)txn;
+    if (name == NULL || guard == NULL || name[0] == '\0' ||
+        strlen(name) > MDS_XATTR_NAME_MAX || vallen > MDS_XATTR_VAL_MAX ||
+        (vallen > 0 && val == NULL)) {
+        return MDS_ERR_INVAL;
+    }
+    if (vallen > 0) {
+        copy = malloc(vallen);
+        if (copy == NULL) {
+            return MDS_ERR_NOMEM;
+        }
+        memcpy(copy, val, vallen);
+    }
+    memdb_lock(m);
+    idx = memdb_inode_find(m, fileid);
+    if (idx < 0) {
+        memdb_unlock(m);
+        free(copy);
+        return MDS_ERR_STALE;
+    }
+    ino = &m->inodes[idx].ino;
+    if ((guard->required_type != 0U &&
+         (uint8_t)ino->type != guard->required_type) ||
+        (ino->flags & guard->required_flags) != guard->required_flags ||
+        (ino->flags & guard->forbidden_flags) != 0U) {
+        memdb_unlock(m);
+        free(copy);
+        return MDS_ERR_STALE;
+    }
+    if (memdb_xattr_find(m, fileid, name) >= 0) {
+        memdb_unlock(m);
+        free(copy);
+        return MDS_ERR_EXISTS;
+    }
+    for (uint32_t i = 0; i < MEMDB_MAX_XATTRS; i++) {
+        if (!m->xattrs[i].used) {
+            free_idx = (int)i;
+            break;
+        }
+    }
+    if (free_idx < 0) {
+        memdb_unlock(m);
+        free(copy);
+        return MDS_ERR_NOSPC;
+    }
+    m->xattrs[free_idx].fileid = fileid;
+    memdb_copy_name(m->xattrs[free_idx].name, sizeof(m->xattrs[free_idx].name),
+                    name);
+    m->xattrs[free_idx].val = copy;
+    m->xattrs[free_idx].vallen = vallen;
+    m->xattrs[free_idx].used = true;
     memdb_unlock(m);
     return MDS_OK;
 }
@@ -5283,6 +5353,7 @@ static const struct mds_authority_ops memdb_auth_ops = {
     .xattr_del                     = mem_xattr_del,
     .xattr_list                    = mem_xattr_list,
     .xattr_exists                  = mem_xattr_exists,
+    .xattr_insert_if_absent        = mem_xattr_insert_if_absent,
     .stripe_map_get                = mem_stripe_map_get,
     .stripe_map_put                = mem_stripe_map_put,
     .stripe_map_del                = mem_stripe_map_del,

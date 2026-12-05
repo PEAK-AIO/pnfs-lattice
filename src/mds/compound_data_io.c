@@ -35,6 +35,7 @@
 #include "inode_cache.h"
 #include "mds_metrics.h"
 #include "hpc_shared.h"
+#include "dyn_stripe.h"       /* dynamic striping: CREATE geometry, proxy I/O */
 #include "layout_commit_aggregator.h"  /* Phase F of docs/hpc-nto1-plan.md */
 
 
@@ -635,6 +636,16 @@ enum nfs4_status op_open(struct compound_data *cd,
 				uint64_t lg_offset = 0, lg_length = 0;
 				struct nfs4_stateid lg_sid;
 				bool do_fused = false;
+				/*
+				 * Dynamic striping (dyn_stripe.h): a new regular
+				 * file carries the geometry word from its CREATE
+				 * transaction on.  Never under an HPC-Shared
+				 * parent -- the wide pre-warm / inheritance path
+				 * owns those files -- and only while the engine's
+				 * gate is open (0 otherwise: identical create).
+				 */
+				const uint32_t dyn_flags = parent_hpc_shared
+					? 0U : dyn_stripe_create_flags(cd->dyn);
 
 				memset(&lg_sid, 0, sizeof(lg_sid));
 				if (cd->prealloc != NULL && cd->ops != NULL &&
@@ -673,6 +684,24 @@ enum nfs4_status op_open(struct compound_data *cd,
 					}
 				}
 
+				if (do_fused && dyn_flags != 0U) {
+					/*
+					 * A dynamically striped file's grants never
+					 * cross a region: the fused pregrant row is
+					 * clamped to region 0 (the only region a
+					 * new file has), and a LAYOUTGET that already
+					 * starts past it is not fused at all -- the
+					 * LAYOUTGET op claims the region itself.
+					 */
+					const uint64_t dyn_t =
+						dyn_stripe_threshold(cd->dyn);
+
+					if (lg_offset >= dyn_t) {
+						do_fused = false;
+					} else if (lg_length > dyn_t - lg_offset) {
+						lg_length = dyn_t - lg_offset;
+					}
+				}
 				if (do_fused) {
 					bool layout_ok = false;
 					/*
@@ -689,7 +718,7 @@ enum nfs4_status op_open(struct compound_data *cd,
 					st = mds_cat_ns_create_with_layout(
 						cd->cat, cd->current_fh.fileid,
 						a->name, MDS_FTYPE_REG,
-						eff_mode, eff_uid, eff_gid,
+						eff_mode, eff_uid, eff_gid, dyn_flags,
 						cd->prealloc, &inode,
 						lg_clientid, lg_iomode,
 						lg_offset, lg_length,
@@ -741,10 +770,11 @@ enum nfs4_status op_open(struct compound_data *cd,
 						       pre_entry.nfs_fh_len);
 					}
 				} else {
-					st = cat_create(cd,
+					st = cat_create_flags(cd,
 						cd->current_fh.fileid,
 						a->name, MDS_FTYPE_REG,
 						eff_mode, eff_uid, eff_gid,
+						dyn_flags,
 						cd->prealloc, &inode);
 				}
 			}
@@ -2176,10 +2206,26 @@ proxy_read:
 		if (nfs4_result_ensure_read(res) == NULL) {
 			return NFS4ERR_RESOURCE;
 		}
-		st = mds_proxy_read(cd->proxy, cd->cat, cd->current_fh.fileid,
-				    proxy_inode.size,
-				    a->offset, count,
-				    r->data, &r->data_len, &r->eof);
+		if (dyn_flags_marked(proxy_inode.flags)) {
+			/* Dynamically striped file: the bytes past region 0
+			 * live in the region records' objects (dyn_stripe.h).
+			 * Without the engine the mapping is unknown: fail
+			 * closed rather than read the wrong object. */
+			if (cd->dyn == NULL) {
+				return NFS4ERR_IO;
+			}
+			st = dyn_stripe_proxy_read(cd->dyn, &proxy_inode,
+						   proxy_inode.size,
+						   a->offset, count,
+						   r->data, &r->data_len,
+						   &r->eof);
+		} else {
+			st = mds_proxy_read(cd->proxy, cd->cat,
+					    cd->current_fh.fileid,
+					    proxy_inode.size,
+					    a->offset, count,
+					    r->data, &r->data_len, &r->eof);
+		}
 		if (st != MDS_OK) {
 			return mds_status_to_nfs4(st);
 }
@@ -2387,16 +2433,32 @@ proxy_write:
 		uint32_t written = 0;
 		enum mds_status st;
 		uint64_t pre_write_size = 0;
-		{
-			struct mds_inode pw_pre;
-			if (cat_getattr(cd, cd->current_fh.fileid, &pw_pre) == MDS_OK) {
-				pre_write_size = pw_pre.size;
-			}
+		struct mds_inode pw_pre;
+		bool pw_pre_valid = false;
+
+		if (cat_getattr(cd, cd->current_fh.fileid, &pw_pre) == MDS_OK) {
+			pre_write_size = pw_pre.size;
+			pw_pre_valid = true;
 		}
 
-		st = mds_proxy_write(cd->proxy, cd->cat, cd->current_fh.fileid,
-				     a->offset, a->data, a->data_len,
-				     &written);
+		if (pw_pre_valid && dyn_flags_marked(pw_pre.flags)) {
+			/* Dynamically striped file: route each stripe unit
+			 * to its region object, claiming the region when
+			 * needed (dyn_stripe.h).  Fail closed without the
+			 * engine -- a plain 1x1 write would land region >= 1
+			 * bytes in the wrong object. */
+			if (cd->dyn == NULL) {
+				return NFS4ERR_IO;
+			}
+			st = dyn_stripe_proxy_write(cd->dyn, &pw_pre,
+						    a->offset, a->data,
+						    a->data_len, &written);
+		} else {
+			st = mds_proxy_write(cd->proxy, cd->cat,
+					     cd->current_fh.fileid,
+					     a->offset, a->data, a->data_len,
+					     &written);
+		}
 		if (st != MDS_OK) {
 			MDS_LOG_ERROR(LOG_COMP_NFS,
 				"DBG WRITE: proxy_write failed fh=%llu st=%d checks=%d",
@@ -2436,6 +2498,16 @@ proxy_write:
 				}
 				if (wr_clear) {
 					inode.mode = wr_clear_mode;
+				}
+				/* Dynamic striping: the other objects of the
+				 * grown regions follow the new size before it
+				 * becomes visible (dyn_stripe.h); the written
+				 * unit's object was extended by the write. */
+				if (new_end > pre_write_size && cd->dyn != NULL &&
+				    dyn_flags_marked(inode.flags)) {
+					(void)dyn_stripe_size_grew(cd->dyn, &inode,
+								   pre_write_size,
+								   new_end);
 				}
 				{
 					/* setattr always bumps ctime+change;

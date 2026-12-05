@@ -1658,7 +1658,7 @@ static void test_catalogue_memdb_identity_and_capabilities(void)
 	memset(&entry, 0xFF, sizeof(entry));
 	ASSERT_EQ(mds_cat_ns_create_with_layout(cat, MDS_FILEID_ROOT,
 						"fused", MDS_FTYPE_REG,
-						0644, 0, 0, NULL, &out,
+						0644, 0, 0, 0, NULL, &out,
 						1, 2, 0, UINT64_MAX, &sid, 1,
 						&layout_ok, &entry, &pop_unit),
 		  MDS_ERR_NOSUPPORT);

@@ -44,6 +44,7 @@ struct layout_commit_aggregator;
 struct deleg_table;
 struct dir_deleg_table;
 struct layout_recall;
+struct dyn_stripe_ctx;
 
 /* -----------------------------------------------------------------------
  * Configuration
@@ -169,6 +170,9 @@ struct rpc_server_config {
      * (every LAYOUTCOMMIT writes synchronously, matching
      * pre-Phase-F behaviour). */
     struct layout_commit_aggregator *lcommit_agg;
+    /* Dynamic striping engine (dyn_stripe.h); NULL = no engine, marked
+     * inodes fail closed. */
+    struct dyn_stripe_ctx *dyn;
     struct deleg_table *dt;
     struct dir_deleg_table *ddt; /**< Dir delegation table (NULL when feature off). */
     /*

@@ -2680,6 +2680,201 @@ enum mds_status mds_proxy_truncate_ds_file(const struct mds_proxy_ctx *ctx,
     return MDS_OK;
 }
 
+/* -----------------------------------------------------------------------
+ * Dynamic striping helpers (dyn_stripe.c)
+ *
+ * A region claim creates its slot objects EXCLUSIVELY at private
+ * coordinates (so two heads claiming the same region never share a
+ * name), may bind a pool object by hard link (same inode, so the
+ * captured handle stays valid), and sizes an object to its sparse
+ * length so DS-direct reads below EOF see zeros rather than EOF.
+ * ----------------------------------------------------------------------- */
+
+/*
+ * Create {mount}/data/{fileid}_{stripe}_{mirror} with O_EXCL at mode
+ * 0666 and capture its server file handle (syscall path first, NFS3
+ * RPC fallback as for mds_proxy_ensure_ds_file_fh).
+ * @return MDS_OK; MDS_ERR_EXISTS when the name already exists (nothing
+ *         created, no handle captured); MDS_ERR_NOTFOUND when the DS is
+ *         not mounted here; MDS_ERR_IO otherwise.  On an I/O failure
+ *         after the create the name is unlinked again (best effort) so
+ *         a failed claim leaves nothing behind.
+ */
+enum mds_status mds_proxy_create_ds_file_excl_fh(
+    const struct mds_proxy_ctx *ctx,
+    uint32_t ds_id, uint64_t fileid,
+    uint32_t stripe, uint32_t mirror,
+    uint8_t *fh_out, uint32_t *fh_len)
+{
+    const char *mount;
+    char file_path[MDS_MAX_PATH];
+    int fd;
+    enum fh_capture_result res;
+    int handle_type = -1;
+    uint32_t handle_bytes = 0;
+    enum mds_status st;
+
+    if (ctx == NULL || fh_out == NULL || fh_len == NULL || *fh_len == 0) {
+        return MDS_ERR_INVAL;
+    }
+    if (ds_id >= MDS_PROXY_MAX_DS || !ctx->mounts[ds_id].registered) {
+        return MDS_ERR_NOTFOUND;
+    }
+
+    MDS_PHASE_SCOPE(MDS_PHASE_DS_IO);
+
+    mount = find_mount(ctx, ds_id);
+    if (mount == NULL ||
+        build_ds_path(file_path, sizeof(file_path), mount,
+                      fileid, stripe, mirror) != 0) {
+        return MDS_ERR_NOTFOUND;
+    }
+    fd = open(file_path, O_WRONLY | O_CREAT | O_EXCL, 0666);
+    if (fd < 0 && errno == ENOENT) {
+        ds_data_dir_ensure(mount);
+        fd = open(file_path, O_WRONLY | O_CREAT | O_EXCL, 0666);
+    }
+    if (fd < 0) {
+        return (errno == EEXIST) ? MDS_ERR_EXISTS : MDS_ERR_IO;
+    }
+    (void)fchmod(fd, 0666);
+    close(fd);
+
+    res = proxy_name_to_handle(file_path, ctx->fh_knfsd_strict,
+                               fh_out, *fh_len, fh_len,
+                               &handle_type, &handle_bytes);
+    if (res == FH_CAPTURE_OK) {
+        atomic_fetch_add_explicit(&g_branch_metrics.ds_fh_capture_syscall,
+                                  1, memory_order_relaxed);
+        return MDS_OK;
+    }
+    st = ensure_ds_file_fh_rpc(ctx, ds_id, fileid, stripe, mirror,
+                               fh_out, fh_len);
+    if (st == MDS_OK) {
+        atomic_fetch_add_explicit(&g_branch_metrics.ds_fh_capture_rpc,
+                                  1, memory_order_relaxed);
+        return MDS_OK;
+    }
+    atomic_fetch_add_explicit(&g_branch_metrics.ds_fh_capture_failed,
+                              1, memory_order_relaxed);
+    (void)unlink(file_path);
+    return MDS_ERR_IO;
+}
+
+/*
+ * Give the object {src_fileid}_{src_stripe}_{src_mirror} the additional
+ * name {dst_fileid}_{dst_stripe}_{dst_mirror} on the same DS (link(2)
+ * through the MDS's mount).  The inode, and so the captured handle,
+ * is unchanged.
+ * @return MDS_OK; MDS_ERR_EXISTS when the new name is taken;
+ *         MDS_ERR_NOTFOUND when the DS is not mounted or the source is
+ *         gone; MDS_ERR_NOSUPPORT when the DS refuses hard links
+ *         (EPERM / EOPNOTSUPP / EXDEV); MDS_ERR_IO otherwise.
+ */
+enum mds_status mds_proxy_link_ds_file(const struct mds_proxy_ctx *ctx,
+                                       uint32_t ds_id,
+                                       uint64_t src_fileid, uint32_t src_stripe,
+                                       uint32_t src_mirror,
+                                       uint64_t dst_fileid, uint32_t dst_stripe,
+                                       uint32_t dst_mirror)
+{
+    const char *mount;
+    char src_path[MDS_MAX_PATH];
+    char dst_path[MDS_MAX_PATH];
+
+    if (ctx == NULL) {
+        return MDS_ERR_INVAL;
+    }
+
+    MDS_PHASE_SCOPE(MDS_PHASE_DS_IO);
+
+    mount = find_mount(ctx, ds_id);
+    if (mount == NULL) {
+        return MDS_ERR_NOTFOUND;
+    }
+    if (build_ds_path(src_path, sizeof(src_path), mount,
+                      src_fileid, src_stripe, src_mirror) != 0 ||
+        build_ds_path(dst_path, sizeof(dst_path), mount,
+                      dst_fileid, dst_stripe, dst_mirror) != 0) {
+        return MDS_ERR_IO;
+    }
+    if (link(src_path, dst_path) != 0) {
+        switch (errno) {
+        case EEXIST:
+            return MDS_ERR_EXISTS;
+        case ENOENT:
+        case ESTALE:
+            return MDS_ERR_NOTFOUND;
+        case EPERM:
+        case EOPNOTSUPP:
+        case EXDEV:
+            return MDS_ERR_NOSUPPORT;
+        default:
+            return MDS_ERR_IO;
+        }
+    }
+    return MDS_OK;
+}
+
+enum mds_status mds_proxy_mount_path(const struct mds_proxy_ctx *ctx,
+                                     uint32_t ds_id, char *buf, size_t cap)
+{
+    const char *mount;
+    int n;
+
+    if (ctx == NULL || buf == NULL || cap == 0) {
+        return MDS_ERR_INVAL;
+    }
+    mount = find_mount(ctx, ds_id);
+    if (mount == NULL) {
+        return MDS_ERR_NOTFOUND;
+    }
+    n = snprintf(buf, cap, "%s", mount);
+    if (n < 0 || (size_t)n >= cap) {
+        return MDS_ERR_INVAL;
+    }
+    return MDS_OK;
+}
+
+/*
+ * Set the length of a DS object exactly (truncate(2)): growing it
+ * creates a sparse tail that reads as zeros, shrinking it discards
+ * bytes.  Callers decide the policy (dyn_stripe.c only ever grows an
+ * unpublished object, and shrinks only on SETATTR(size)).
+ * @return MDS_OK; MDS_ERR_NOTFOUND when the DS is not mounted or the
+ *         object is gone; MDS_ERR_IO otherwise.
+ */
+enum mds_status mds_proxy_truncate_ds_file_to(const struct mds_proxy_ctx *ctx,
+                                              uint32_t ds_id,
+                                              uint64_t fileid,
+                                              uint32_t stripe,
+                                              uint32_t mirror,
+                                              uint64_t length)
+{
+    const char *mount;
+    char file_path[MDS_MAX_PATH];
+
+    if (ctx == NULL || length > (uint64_t)INT64_MAX) {
+        return MDS_ERR_INVAL;
+    }
+
+    MDS_PHASE_SCOPE(MDS_PHASE_DS_IO);
+
+    mount = find_mount(ctx, ds_id);
+    if (mount == NULL) {
+        return MDS_ERR_NOTFOUND;
+    }
+    if (build_ds_path(file_path, sizeof(file_path), mount,
+                      fileid, stripe, mirror) != 0) {
+        return MDS_ERR_IO;
+    }
+    if (truncate(file_path, (off_t)length) != 0) {
+        return (errno == ENOENT || errno == ESTALE) ? MDS_ERR_NOTFOUND
+                                                    : MDS_ERR_IO;
+    }
+    return MDS_OK;
+}
+
 enum mds_status mds_proxy_unlink_ds_file(const struct mds_proxy_ctx *ctx,
                                          uint32_t ds_id,
                                          uint64_t fileid,

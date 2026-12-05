@@ -1124,7 +1124,8 @@ static void create_apply_pop(struct create_ctx *c, const struct create_pop *pop)
 static enum mds_status daos_ns_create(struct mds_catalogue *cat, struct mds_cat_txn *txn,
                                       uint64_t parent, const char *name,
                                       enum mds_file_type type, uint32_t mode, uint64_t uid,
-                                      uint64_t gid, struct ds_prealloc_ctx *prealloc,
+                                      uint64_t gid, uint32_t inode_flags,
+                                      struct ds_prealloc_ctx *prealloc,
                                       struct mds_inode *out)
 {
     struct daos_backend *b = be_of(cat);
@@ -1156,6 +1157,7 @@ static enum mds_status daos_ns_create(struct mds_catalogue *cat, struct mds_cat_
         return st;
     }
     build_child(&c.child, fileid, parent, type, mode, uid, gid, now_ts());
+    c.child.flags |= inode_flags;
     create_apply_pop(&c, &pop);
 
     st = daos_run_txn(b, DAOS_TXN_MUTATING, "ns_create", create_body, &c);
