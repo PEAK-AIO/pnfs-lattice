@@ -36,12 +36,17 @@
 #include "ds_prealloc.h"
 #include "quota.h"
 #include "open_state.h"
+#include "stripe_unit_fleet.h"
 
 #include <time.h>
 
 struct mds_rondb_state {
 	struct mds_rondb_config cfg;
 	void                   *handle;
+	/* stripe_unit_max_bytes above 2 GiB: this head may store stripe
+	 * units above 4 GiB - 1, so the bootstrap raises the schema
+	 * version row to RONDB_SCHEMA_VERSION_WIDE_UNIT (rondb_schema.h). */
+	bool                    wide_units;
 	/* Phase 9B: multi-MDS locking state. */
 	bool                    multi_mds;
 	uint32_t                lock_ttl_ms;
@@ -404,6 +409,8 @@ enum mds_status catalogue_rondb_open(const struct mds_config *cfg,
 	cat->cluster_ops = &rondb_cluster_ops;
 	cat->backend_private = state;
 
+	state->wide_units =
+		cfg->stripe_unit_max_bytes > MDS_STRIPE_UNIT_MAX_DEFAULT;
 	/* Phase 9B: multi-MDS config. */
 	state->multi_mds = (cfg->cluster_size > 1);
 	state->lock_ttl_ms = 30000; /* 30s default */
@@ -462,14 +469,161 @@ static void catalogue_rondb_close_backend(struct mds_catalogue *cat)
 	}
 }
 
+/*
+ * Whether this cluster can store stripe units above 4 GiB - 1: the
+ * stripe_unit_hi column exists and the version row carries the guard.
+ * Checked by the probe when the ceiling is raised, so a head that
+ * cannot store what its configuration allows does not start (main.c
+ * gives up after the bootstrap/probe retries).
+ */
+static bool rondb_wide_units_ready(struct mds_rondb_state *state)
+{
+	uint64_t version = 0;
+
+	if (rondb_shim_stripe_unit_hi_present(state->handle) != 1) {
+		return false;
+	}
+	if (rondb_shim_schema_version_get(state->handle, &version) != 0) {
+		return false;
+	}
+	return version >= RONDB_SCHEMA_VERSION_WIDE_UNIT;
+}
+
 static enum mds_status catalogue_rondb_probe_backend(struct mds_catalogue *cat)
 {
     struct mds_rondb_state *state = rondb_state(cat);
+    uint64_t version = 0;
 
     if (state == NULL) {
         return MDS_ERR_INVAL;
     }
-    return rondb_shim_probe(state->handle) == 0 ? MDS_OK : MDS_ERR_IO;
+    if (rondb_shim_probe(state->handle) != 0) {
+        return MDS_ERR_IO;
+    }
+    /* A version row above what this build knows was written by a
+     * newer build (the bootstrap refuses it as a downgrade).  The
+     * start-up loop in main.c retries the probe after a failed
+     * bootstrap and continues once it succeeds, so the probe must
+     * fail too, or this build would serve rows it does not fully
+     * read; builds before this check log the refusal and continue. */
+    if (rondb_shim_schema_version_get(state->handle, &version) == 0 &&
+        version > RONDB_SCHEMA_VERSION_WIDE_UNIT) {
+        MDS_LOG_ERROR(LOG_COMP_CAT,
+            "RonDB schema version %llu is newer than this build (%u): "
+            "not serving it", (unsigned long long)version,
+            (unsigned)RONDB_SCHEMA_VERSION_WIDE_UNIT);
+        return MDS_ERR_NOSUPPORT;
+    }
+    if (state->wide_units && !rondb_wide_units_ready(state)) {
+        MDS_LOG_WARN(LOG_COMP_CAT,
+            "stripe_unit_max_bytes is above 2 GiB but this cluster is "
+            "not ready to store wide stripe units (see the bootstrap "
+            "messages)");
+        return MDS_ERR_NOSUPPORT;
+    }
+    return MDS_OK;
+}
+
+/*
+ * The fleet gate (stripe_unit_fleet.h): the version row is raised only
+ * while every other registered head has published the marker that
+ * proves it runs a build with the 64-bit stripe unit.  A build from
+ * before the guard would log the refusal and serve a wide file with
+ * the low word of its unit; this is the one moment it can be kept
+ * from that.  Fails closed on any read failure.
+ */
+static enum mds_status rondb_wide_units_fleet_gate(struct mds_catalogue *cat,
+						   struct mds_rondb_state *state)
+{
+	struct stripe_unit_fleet_result fleet;
+	enum mds_status st;
+
+	st = stripe_unit_fleet_check(cat, state->mds_id, &fleet);
+	if (st != MDS_OK) {
+		MDS_LOG_ERROR(LOG_COMP_CAT,
+			"stripe_unit_max_bytes is above 2 GiB but the node "
+			"registry or its markers could not be read (%s): the "
+			"schema guard is not raised and this head does not "
+			"start", mds_status_str(st));
+		return st;
+	}
+	if (!fleet.all_aware) {
+		MDS_LOG_ERROR(LOG_COMP_CAT,
+			"stripe_unit_max_bytes is above 2 GiB but head %u (%s, "
+			"boot_epoch=%llu, last heartbeat %llu) has not published "
+			"the 64-bit stripe-unit marker: it runs a build without "
+			"it, or has not started with this release yet.  The "
+			"schema guard is not raised and this head does not "
+			"start.  Upgrade and restart that head first, remove its "
+			"registry row if it is decommissioned, or lower "
+			"stripe_unit_max_bytes",
+			(unsigned)fleet.blocking_id, fleet.blocking_host,
+			(unsigned long long)fleet.blocking_epoch,
+			(unsigned long long)fleet.blocking_heartbeat_ns);
+		return MDS_ERR_NOSUPPORT;
+	}
+	MDS_LOG_INFO(LOG_COMP_CAT,
+		"stripe_unit_max_bytes is above 2 GiB: %u other registered "
+		"head(s) carry the 64-bit stripe-unit marker",
+		(unsigned)fleet.checked);
+	return MDS_OK;
+}
+
+/*
+ * Wide-stripe-unit guard (rondb_schema.h, v11): raise the version row
+ * once, before the first wide unit can be stored, so a build without the
+ * 64-bit stripe unit refuses to start against this cluster from now on.
+ * A head that cannot set the guard must not run with the ceiling raised.
+ */
+static enum mds_status rondb_bootstrap_wide_units_guard(
+	struct mds_catalogue *cat, struct mds_rondb_state *state)
+{
+	uint64_t version = 0;
+	enum mds_status st;
+
+	if (rondb_shim_stripe_unit_hi_present(state->handle) != 1) {
+		/* The online ALTER was refused (the table predates the
+		 * column and has no variable-size part): without the
+		 * column no wide unit can be stored, so the guard is not
+		 * set and the probe keeps this head from starting. */
+		MDS_LOG_ERROR(LOG_COMP_CAT,
+			"stripe_unit_max_bytes is above 2 GiB but "
+			"mds_stripe_maps has no stripe_unit_hi column: add "
+			"it with a copying ALTER through a MySQL server "
+			"attached to the cluster (ALTER TABLE "
+			"mds_stripe_maps ADD COLUMN stripe_unit_hi INT "
+			"UNSIGNED NULL COLUMN_FORMAT DYNAMIC, "
+			"ALGORITHM=COPY) or recreate the table with the "
+			"heads stopped, then start this head again");
+		return MDS_ERR_NOSUPPORT;
+	}
+	if (rondb_shim_schema_version_get(state->handle, &version) != 0) {
+		return MDS_ERR_IO;
+	}
+	if (version >= RONDB_SCHEMA_VERSION_WIDE_UNIT) {
+		return MDS_OK;
+	}
+	st = rondb_wide_units_fleet_gate(cat, state);
+	if (st != MDS_OK) {
+		return st;
+	}
+	if (rondb_shim_schema_version_set(state->handle,
+					  RONDB_SCHEMA_VERSION_WIDE_UNIT) != 0) {
+		MDS_LOG_ERROR(LOG_COMP_CAT,
+			"stripe_unit_max_bytes is above 2 GiB but the RonDB "
+			"schema version could not be raised to %u",
+			(unsigned)RONDB_SCHEMA_VERSION_WIDE_UNIT);
+		return MDS_ERR_IO;
+	}
+	MDS_LOG_WARN(LOG_COMP_CAT,
+		"stripe_unit_max_bytes is above 2 GiB: RonDB schema version "
+		"raised %llu -> %u; builds without the 64-bit stripe unit "
+		"refuse to start against this cluster from now on (rollback: "
+		"mds_backend_probe --wide-units-rollback once no wide file "
+		"remains)",
+		(unsigned long long)version,
+		(unsigned)RONDB_SCHEMA_VERSION_WIDE_UNIT);
+	return MDS_OK;
 }
 
 enum mds_status mds_rondb_bootstrap(struct mds_catalogue *cat)
@@ -492,6 +646,73 @@ enum mds_status mds_rondb_bootstrap(struct mds_catalogue *cat)
 		return MDS_ERR_IO;
 	}
 
+	if (state->wide_units) {
+		return rondb_bootstrap_wide_units_guard(cat, state);
+	}
+	return MDS_OK;
+}
+
+/* Counts the stripe-map headers whose unit does not fit 32 bits. */
+static int rondb_wide_unit_count_cb(uint64_t fileid, uint32_t stripe_count,
+				    uint64_t stripe_unit, uint32_t mirror_count,
+				    const struct mds_ds_map_entry *entries,
+				    void *ctx)
+{
+	uint64_t *count = ctx;
+
+	(void)stripe_count;
+	(void)mirror_count;
+	(void)entries;
+	if (stripe_unit > (uint64_t)UINT32_MAX) {
+		(*count)++;
+		MDS_LOG_INFO(LOG_COMP_CAT,
+			"wide stripe unit still stored: fileid=%llu unit=%llu",
+			(unsigned long long)fileid,
+			(unsigned long long)stripe_unit);
+	}
+	return 0;
+}
+
+enum mds_status mds_rondb_wide_units_rollback(struct mds_catalogue *cat)
+{
+	struct mds_rondb_state *state = rondb_state(cat);
+	uint64_t wide_count = 0;
+	uint64_t version = 0;
+	enum mds_status st;
+
+	if (state == NULL) {
+		return MDS_ERR_INVAL;
+	}
+	st = mds_cat_stripe_map_scan(cat, rondb_wide_unit_count_cb, &wide_count);
+	if (st != MDS_OK) {
+		return st;
+	}
+	if (wide_count > 0) {
+		MDS_LOG_ERROR(LOG_COMP_CAT,
+			"wide-units rollback refused: %llu stripe-map header(s) "
+			"still carry a unit above 4 GiB - 1; remove those files "
+			"with this build first",
+			(unsigned long long)wide_count);
+		return MDS_ERR_NOTEMPTY;
+	}
+	if (rondb_shim_schema_version_get(state->handle, &version) != 0) {
+		return MDS_ERR_IO;
+	}
+	if (version != RONDB_SCHEMA_VERSION_WIDE_UNIT) {
+		MDS_LOG_INFO(LOG_COMP_CAT,
+			"wide-units rollback: schema version is %llu, nothing "
+			"to do", (unsigned long long)version);
+		return MDS_OK;
+	}
+	if (rondb_shim_schema_version_set(state->handle,
+					  RONDB_SCHEMA_VERSION) != 0) {
+		return MDS_ERR_IO;
+	}
+	MDS_LOG_WARN(LOG_COMP_CAT,
+		"wide-units rollback: RonDB schema version set back %u -> %u; "
+		"builds without the 64-bit stripe unit may start again",
+		(unsigned)RONDB_SCHEMA_VERSION_WIDE_UNIT,
+		(unsigned)RONDB_SCHEMA_VERSION);
 	return MDS_OK;
 }
 
@@ -966,7 +1187,7 @@ static enum mds_status catalogue_rondb_ns_create_wide(
 	const char *name,
 	const struct mds_inode *child,
 	uint32_t stripe_count,
-	uint32_t stripe_unit,
+	uint64_t stripe_unit,
 	uint32_t mirror_count,
 	const struct mds_ds_map_entry *entries,
 	bool *safe_to_discard)
@@ -2231,7 +2452,7 @@ static uint8_t *stripe_scratch_get(size_t need)
 
 static enum mds_status catalogue_rondb_stripe_map_get(
 	struct mds_catalogue *cat, uint64_t fileid,
-	uint32_t *stripe_count, uint32_t *stripe_unit,
+	uint32_t *stripe_count, uint64_t *stripe_unit,
 	uint32_t *mirror_count,
 	struct mds_ds_map_entry **entries)
 {
@@ -2239,7 +2460,8 @@ static enum mds_status catalogue_rondb_stripe_map_get(
 	uint8_t *buf = NULL;
 	uint32_t buflen;
 	uint32_t outlen = 0;
-	uint32_t sc = 0, su = 0, mc = 0;
+	uint32_t sc = 0, mc = 0;
+	uint64_t su = 0;
 	int rc;
 
 	if (h == NULL || stripe_count == NULL || stripe_unit == NULL ||
@@ -2303,7 +2525,7 @@ static enum mds_status catalogue_rondb_stripe_map_get(
 
 static enum mds_status catalogue_rondb_stripe_map_put(
 	struct mds_catalogue *cat, uint64_t fileid,
-	uint32_t stripe_count, uint32_t stripe_unit,
+	uint32_t stripe_count, uint64_t stripe_unit,
 	uint32_t mirror_count,
 	const struct mds_ds_map_entry *entries)
 {
@@ -3116,7 +3338,7 @@ static enum mds_status catalogue_rondb_layout_grant_union(
  */
 static enum mds_status catalogue_rondb_layoutget_fused(
 	struct mds_catalogue *cat, uint64_t fileid,
-	uint32_t *stripe_count, uint32_t *stripe_unit,
+	uint32_t *stripe_count, uint64_t *stripe_unit,
 	uint32_t *mirror_count, struct mds_ds_map_entry **entries,
 	const struct nfs4_stateid *stateid,
 	uint64_t clientid, uint32_t iomode, uint64_t offset,
@@ -3137,7 +3359,8 @@ static enum mds_status catalogue_rondb_layoutget_fused(
 			 (size_t)MDS_MAX_MIRRORS *
 			 RONDB_STRIPE_ENTRY_SIZE;
 	uint32_t outlen = 0;
-	uint32_t sc, su, mc, i, total;
+	uint32_t sc, mc, i, total;
+	uint64_t su;
 	int rc;
 
 	if (h == NULL || stateid == NULL || stripe_count == NULL ||
@@ -3206,7 +3429,7 @@ static enum mds_status catalogue_rondb_layoutget_fused(
  * happened" state so callers never read stale data. */
 static void rondb_create_wl_reset_outputs(
 	bool *layout_ok, struct mds_ds_map_entry *layout_entry_out,
-	uint32_t *layout_pop_stripe_unit_out)
+	uint64_t *layout_pop_stripe_unit_out)
 {
 	if (layout_ok != NULL) {
 		*layout_ok = false;
@@ -3240,7 +3463,7 @@ static void rondb_create_wl_apply_pop(
 	uint32_t *layout_ds_id, uint32_t *layout_ds_count,
 	uint32_t *create_stripe_unit,
 	struct mds_ds_map_entry *layout_entry_out,
-	uint32_t *layout_pop_stripe_unit_out)
+	uint64_t *layout_pop_stripe_unit_out)
 {
 	if (!pop->popped) {
 		return;
@@ -3285,7 +3508,7 @@ static enum mds_status catalogue_rondb_ns_create_with_layout(
 	uint32_t layout_mds_id,
 	bool *layout_ok,
 	struct mds_ds_map_entry *layout_entry_out,
-	uint32_t *layout_pop_stripe_unit_out)
+	uint64_t *layout_pop_stripe_unit_out)
 {
 	void *h = rondb_handle(cat);
 	struct mds_inode child;
@@ -3624,7 +3847,7 @@ static enum mds_status rondb_auth_ns_create_wide(
 	const char *name,
 	const struct mds_inode *child,
 	uint32_t stripe_count,
-	uint32_t stripe_unit,
+	uint64_t stripe_unit,
 	uint32_t mirror_count,
 	const struct mds_ds_map_entry *entries,
 	bool *safe_to_discard)
@@ -3965,7 +4188,7 @@ static enum mds_status rondb_auth_alloc_fileid(
 
 static enum mds_status rondb_auth_stripe_map_put(
 	struct mds_catalogue *cat, struct mds_cat_txn *txn,
-	uint64_t fileid, uint32_t sc, uint32_t su,
+	uint64_t fileid, uint32_t sc, uint64_t su,
 	uint32_t mc, const struct mds_ds_map_entry *entries)
 {
 	(void)txn;

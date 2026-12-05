@@ -105,7 +105,7 @@ static void test_word_round_trip(void)
 {
     uint32_t word = 0;
     uint64_t t = 0;
-    uint32_t u = 0;
+    uint64_t u = 0;
     uint32_t code = 0;
 
     fprintf(stdout, "  word_round_trip:                  ");
@@ -128,6 +128,15 @@ static void test_word_round_trip(void)
     ASSERT_EQ(t, 1ULL << 47);
     ASSERT_EQ(u, 1U << 31);
     ASSERT_EQ(code, 31U);
+    /* Units above 32 bits: 64 GiB and the build limit, 1 TiB. */
+    ASSERT_TRUE(dyn_word_encode(1ULL << 36, 1ULL << 36, 7, &word));
+    ASSERT_TRUE(dyn_word_decode(word, &t, &u, &code));
+    ASSERT_EQ(t, 1ULL << 36);
+    ASSERT_EQ(u, 1ULL << 36);
+    ASSERT_TRUE(dyn_word_encode(1ULL << 40, MDS_STRIPE_UNIT_MAX_LIMIT, 7,
+                                &word));
+    ASSERT_TRUE(dyn_word_decode(word, &t, &u, &code));
+    ASSERT_EQ(u, MDS_STRIPE_UNIT_MAX_LIMIT);
     fprintf(stdout, "PASS\n");
     passed++;
 }
@@ -136,7 +145,7 @@ static void test_word_rejects(void)
 {
     uint32_t word = 0;
     uint64_t t = 0;
-    uint32_t u = 0;
+    uint64_t u = 0;
     uint32_t code = 0;
 
     fprintf(stdout, "  word_rejects:                     ");
@@ -148,6 +157,14 @@ static void test_word_rejects(void)
     ASSERT_TRUE(!dyn_word_encode(32 * 1024, 4096, 7, &word));          /* T < 64 KiB */
     ASSERT_TRUE(!dyn_word_encode(8 * MIB, 2048, 7, &word));            /* U < 4 KiB */
     ASSERT_TRUE(!dyn_word_encode(1ULL << 48, (uint32_t)MIB, 7, &word)); /* T too big */
+    /* U above the build limit (2 TiB): refused by the encoder, and a
+     * word carrying that code is refused by the decoder -- the way a
+     * binary with a lower limit refuses a wider file. */
+    ASSERT_TRUE(!dyn_word_encode(1ULL << 41, 1ULL << 41, 7, &word));
+    ASSERT_TRUE(dyn_word_encode(1ULL << 40, 1ULL << 40, 7, &word));
+    word = (word & ~(DYN_WORD_FIELD_MASK << DYN_WORD_LOG2U_SHIFT)) |
+           ((41U - DYN_LOG2U_BASE) << DYN_WORD_LOG2U_SHIFT);
+    ASSERT_TRUE(!dyn_word_decode(word, &t, &u, &code));
     ASSERT_TRUE(!dyn_word_decode(MDS_IFLAG_INLINE_STRIPE, &t, &u, &code)); /* no marker */
     ASSERT_TRUE(!dyn_word_decode(MDS_IFLAG_DYN_STRIPE, &t, &u, &code));    /* code 0 */
     fprintf(stdout, "PASS\n");
@@ -481,6 +498,30 @@ static void test_record_round_trip(void)
     ASSERT_EQ(dyn_record_wire_len(rec), 64U + 4U * (12U + 16U));
     len = dyn_record_encode(rec, &g, buf, sizeof(buf));
     ASSERT_EQ(len, 176U);
+    /* The header bytes a 1 MiB-unit record carried before the unit was
+     * widened (little-endian: magic, version 1, word, region 1, width
+     * 4, unit 0x100000, start 8 MiB, end 40 MiB, claim mds 2, the
+     * formerly reserved word at 44 = high word 0, epoch, seq 9). */
+    {
+        static const uint8_t header[64] = {
+            'D', 'S', 'R', '1',  1, 0, 0, 0,
+            0, 0, 0, 0,          1, 0, 0, 0,
+            4, 0, 0, 0,          0x00, 0x00, 0x10, 0x00,
+            0, 0, 0x80, 0, 0, 0, 0, 0,
+            0, 0, 0x80, 0x02, 0, 0, 0, 0,
+            2, 0, 0, 0,          0, 0, 0, 0,
+            0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+            9, 0, 0, 0, 0, 0, 0, 0,
+        };
+        uint8_t expect[64];
+
+        memcpy(expect, header, sizeof(expect));
+        expect[8] = (uint8_t)(g.word & 0xFFU);
+        expect[9] = (uint8_t)((g.word >> 8) & 0xFFU);
+        expect[10] = (uint8_t)((g.word >> 16) & 0xFFU);
+        expect[11] = (uint8_t)((g.word >> 24) & 0xFFU);
+        ASSERT_EQ(memcmp(buf, expect, 64), 0);
+    }
     ASSERT_EQ(dyn_record_decode(buf, len, &g, &back), MDS_OK);
     ASSERT_TRUE(back != NULL);
     ASSERT_EQ(back->region, 1U);
@@ -500,6 +541,40 @@ static void test_record_round_trip(void)
     ASSERT_EQ(dyn_record_encode(rec, &g, buf, 100), 0U);
     free(back);
     free(rec);
+    /* A 64 GiB unit (T = U = 64 GiB, 4/4/16/8): the low word at 20 is
+     * 0 and the high word at 44 is 16; a binary that knows only the
+     * low word refuses the record (non-zero reserved word), this one
+     * decodes it and the region bounds follow the wide unit. */
+    {
+        struct dyn_geom wide;
+        uint32_t word = 0;
+        uint64_t start = 0;
+        uint64_t end = 0;
+
+        ASSERT_TRUE(dyn_word_encode(1ULL << 36, 1ULL << 36, 7, &word));
+        ASSERT_TRUE(dyn_geom_init(&wide, word, &qa_sched));
+        ASSERT_EQ(wide.unit, 1ULL << 36);
+        ASSERT_TRUE(dyn_region_bounds(&wide, 1, &start, &end, NULL));
+        ASSERT_EQ(start, 1ULL << 36);
+        ASSERT_EQ(end, (1ULL << 36) + 4ULL * (1ULL << 36) * 8ULL);
+        rec = sample_record(&wide);
+        ASSERT_TRUE(rec != NULL);
+        len = dyn_record_encode(rec, &wide, buf, sizeof(buf));
+        ASSERT_EQ(len, 176U);
+        ASSERT_EQ(buf[20] | buf[21] | buf[22] | buf[23], 0U);
+        ASSERT_EQ(buf[44], 16U);
+        ASSERT_EQ(buf[45] | buf[46] | buf[47], 0U);
+        back = NULL;
+        ASSERT_EQ(dyn_record_decode(buf, len, &wide, &back), MDS_OK);
+        ASSERT_TRUE(back != NULL);
+        ASSERT_EQ(back->end, end);
+        ASSERT_TRUE(dyn_record_same(rec, back, &wide));
+        /* The same bytes against the 1 MiB geometry are foreign. */
+        free(back);
+        back = NULL;
+        ASSERT_EQ(dyn_record_decode(buf, len, &g, &back), MDS_ERR_IO);
+        free(rec);
+    }
     fprintf(stdout, "PASS\n");
     passed++;
 }
@@ -609,6 +684,128 @@ static void test_record_dup_and_fh_variety(void)
     passed++;
 }
 
+/* ---- sentinel collisions ---------------------------------------------- */
+
+/*
+ * Repeat the engine's sentinel decision (grow_slot / grow_record_slots:
+ * one byte at need = dyn_slot_local_len() when 0 < need < size) for
+ * every published-region slot and every size on the unit grid, and
+ * collect the distinct offsets where dyn_sentinel_collides() says the
+ * unit at `need` is owned by the same slot index.  The expected sets are
+ * the ones the PMDS handover established with the same geometry code
+ * (sparse_odirect_findings.md section 6.1, evidence 08-lattice-
+ * sentinel-offsets.txt): none for 4/4/16/8, 2/2/16/8, 4/1/16/8 and
+ * 3/3/12/4; units 64 and 568 for 7/1/16/8; unit 16 for 3/1/8/4 (T 4 MiB)
+ * and for 1/1/4/8; units 49 and 70 for 5/1/8/3 (T 16 MiB).
+ */
+static uint32_t collect_collisions(uint64_t threshold,
+                                   const struct dyn_schedule *sched,
+                                   uint64_t *units, uint32_t cap)
+{
+    struct dyn_geom g;
+    uint32_t word = 0;
+    uint32_t count;
+    uint32_t found = 0;
+    uint64_t last_start = 0;
+    uint64_t size_limit;
+    uint32_t region;
+
+    if (!dyn_word_encode(threshold, (uint32_t)MIB, 7, &word) ||
+        !dyn_geom_init(&g, word, sched)) {
+        return UINT32_MAX;
+    }
+    count = dyn_region_count(&g);
+    (void)dyn_region_bounds(&g, count - 1U, &last_start, NULL, NULL);
+    size_limit = last_start + 4ULL * sched->max_width * MIB;
+    for (region = 1; region < count; region++) {
+        uint32_t width = 0;
+        uint32_t slot;
+
+        (void)dyn_region_bounds(&g, region, NULL, NULL, &width);
+        for (slot = 0; slot < width; slot++) {
+            uint64_t reported = UINT64_MAX;
+            uint64_t size;
+
+            for (size = MIB; size <= size_limit; size += MIB) {
+                uint64_t need = dyn_slot_local_len(&g, region, slot, size);
+
+                if (need == 0U || need >= size || need == reported) {
+                    continue;
+                }
+                if (!dyn_sentinel_collides(&g, region, slot, need)) {
+                    continue;
+                }
+                reported = need;
+                if (found < cap) {
+                    units[found] = need / MIB;
+                }
+                found++;
+            }
+        }
+    }
+    return found;
+}
+
+static void test_sentinel_collisions(void)
+{
+    static const struct {
+        uint64_t threshold;
+        struct dyn_schedule sched;
+        uint32_t expected_count;
+        uint64_t expected_units[2];
+    } cases[] = {
+        { 8 * MIB,  { 4, 4, 16, 8 }, 0, { 0, 0 } },
+        { 8 * MIB,  { 2, 2, 16, 8 }, 0, { 0, 0 } },
+        { 8 * MIB,  { 4, 1, 16, 8 }, 0, { 0, 0 } },
+        { 8 * MIB,  { 3, 3, 12, 4 }, 0, { 0, 0 } },
+        { 8 * MIB,  { 7, 1, 16, 8 }, 2, { 64, 568 } },
+        { 4 * MIB,  { 3, 1, 8, 4 },  1, { 16, 0 } },
+        { 8 * MIB,  { 1, 1, 4, 8 },  1, { 16, 0 } },
+        { 16 * MIB, { 5, 1, 8, 3 },  2, { 49, 70 } },
+    };
+    size_t i;
+
+    fprintf(stdout, "  sentinel_collisions:              ");
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint64_t units[2] = { 0, 0 };
+        uint32_t found = collect_collisions(cases[i].threshold,
+                                            &cases[i].sched, units, 2);
+
+        ASSERT_EQ(found, cases[i].expected_count);
+        ASSERT_EQ(units[0], cases[i].expected_units[0]);
+        ASSERT_EQ(units[1], cases[i].expected_units[1]);
+    }
+    /* The owner helper and the predicate on the 7/1/16/8 boundary:
+     * unit 63 is slot 0 of region 1, unit 64 slot 0 of region 2; the
+     * sentinel of (1, 0) at 64 MiB collides, that of (1, 1) at the
+     * same offset (never a real sentinel) does not. */
+    {
+        struct dyn_geom g;
+        struct dyn_schedule s = { 7, 1, 16, 8 };
+        uint32_t word = 0;
+        uint32_t r = 99;
+        uint32_t sl = 99;
+
+        ASSERT_TRUE(dyn_word_encode(8 * MIB, (uint32_t)MIB, 7, &word));
+        ASSERT_TRUE(dyn_geom_init(&g, word, &s));
+        dyn_unit_owner(&g, 63 * MIB, &r, &sl);
+        ASSERT_EQ(r, 1U);
+        ASSERT_EQ(sl, 0U);
+        dyn_unit_owner(&g, 64 * MIB, &r, &sl);
+        ASSERT_EQ(r, 2U);
+        ASSERT_EQ(sl, 0U);
+        ASSERT_TRUE(dyn_sentinel_collides(&g, 1, 0, 64 * MIB));
+        ASSERT_TRUE(!dyn_sentinel_collides(&g, 1, 1, 64 * MIB));
+        /* Inside a region the next unit is another slot's. */
+        ASSERT_TRUE(!dyn_sentinel_collides(&g, 1, 0, 9 * MIB));
+        /* A sentinel below its own region cannot occur: fail closed. */
+        ASSERT_TRUE(dyn_sentinel_collides(&g, 2, 3, 20 * MIB));
+        ASSERT_TRUE(dyn_sentinel_collides(NULL, 1, 0, 64 * MIB));
+    }
+    fprintf(stdout, "PASS\n");
+    passed++;
+}
+
 /* ---- test-only fault specification (dyn_stripe.h) ---------------------- */
 
 static void test_fault_spec(void)
@@ -663,6 +860,7 @@ int main(void)
     test_record_round_trip();
     test_record_rejects();
     test_record_dup_and_fh_variety();
+    test_sentinel_collisions();
     test_fault_spec();
     fprintf(stdout, "%d passed, %d failed\n", passed, failed);
     return failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

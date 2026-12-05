@@ -45,6 +45,7 @@ struct deleg_table;
 struct dir_deleg_table;
 struct layout_recall;
 struct dyn_stripe_ctx;
+struct object_length_ctx;
 
 /* -----------------------------------------------------------------------
  * Configuration
@@ -85,7 +86,7 @@ struct rpc_server_config {
     uint16_t    port;           /**< TCP port (0 = RPC_DEFAULT_PORT). */
     uint32_t    mds_id;         /**< MDS node ID for stateid/deviceid. */
     uint64_t    write_verf;     /**< Server boot epoch for writeverf4. */
-    uint32_t    stripe_unit;    /**< Stripe unit (0 = 64 KiB default). */
+    uint64_t    stripe_unit;    /**< Stripe unit (0 = 64 KiB default). */
     uint8_t     ds_getdev_transport; /**< GETDEVICEINFO ds_transport: 0=tcp,1=rdma,2=both. */
     uint16_t    ds_rdma_port;       /**< RDMA port advertised (0 -> 20049). */
     bool        auto_widen_lease_on_4k; /**< Widen generic 4 KiB leases. */
@@ -173,6 +174,8 @@ struct rpc_server_config {
     /* Dynamic striping engine (dyn_stripe.h); NULL = no engine, marked
      * inodes fail closed. */
     struct dyn_stripe_ctx *dyn;
+    /* Object lengths of HPC-Shared files (object_length.h); NULL = off. */
+    struct object_length_ctx *olen;
     struct deleg_table *dt;
     struct dir_deleg_table *ddt; /**< Dir delegation table (NULL when feature off). */
     /*

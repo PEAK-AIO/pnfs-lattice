@@ -178,7 +178,7 @@ struct test_scan_ctx {
     uint32_t count;
 };
 
-static int test_scan_cb(uint64_t fileid, uint32_t sc, uint32_t su,
+static int test_scan_cb(uint64_t fileid, uint32_t sc, uint64_t su,
                          uint32_t mc, const struct mds_ds_map_entry *ent,
                          void *arg)
 {
@@ -333,7 +333,8 @@ static void test_resilver_copies_data(void)
     VERIFY(memcmp(data, read_buf, 1024) == 0);
 
     /* Verify stripe map was updated. */
-    uint32_t sc, su, mc;
+    uint32_t sc, mc;
+    uint64_t su;
     struct mds_ds_map_entry *new_ent = NULL;
     enum mds_status st = mds_cat_stripe_map_get(db, 100, &sc, &su, &mc,
                                                    &new_ent);
@@ -744,7 +745,8 @@ static void test_rejects_short_copy(void)
 
     /* The worker should finish (DONE) but the file should NOT have been
      * committed -- stripe map must still point to DS2 (original). */
-    uint32_t sc, su, mc;
+    uint32_t sc, mc;
+    uint64_t su;
     struct mds_ds_map_entry *map_ent = NULL;
     VERIFY(mds_cat_stripe_map_get(db, 300, &sc, &su, &mc, &map_ent) == MDS_OK);
     VERIFY(map_ent[1].ds_id == 2);  /* NOT updated to DS3 */

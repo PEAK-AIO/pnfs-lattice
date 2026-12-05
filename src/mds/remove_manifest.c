@@ -303,7 +303,7 @@ static void rm_finalize_inode(struct remove_manifest *rm,
 	struct mds_ds_map_entry inline_sm;
 	const struct mds_ds_map_entry *sm = NULL;
 	uint32_t sc = 0;
-	uint32_t su = 0;
+	uint64_t su = 0;
 	uint32_t mc = 0;
 
 	if (ino == NULL || ino->fileid == 0) {

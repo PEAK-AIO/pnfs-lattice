@@ -378,7 +378,7 @@ enum mds_status mds_cat_ns_create_wide(
     const char *name,
     const struct mds_inode *child,
     uint32_t stripe_count,
-    uint32_t stripe_unit,
+    uint64_t stripe_unit,
     uint32_t mirror_count,
     const struct mds_ds_map_entry *entries,
     bool *safe_to_discard)
@@ -411,7 +411,7 @@ enum mds_status mds_cat_ns_create_with_layout(
     uint32_t layout_mds_id,
     bool *layout_ok,
     struct mds_ds_map_entry *layout_entry_out,
-    uint32_t *layout_pop_stripe_unit_out)
+    uint64_t *layout_pop_stripe_unit_out)
 {
     /* Every out-param is in its documented "nothing happened" state
      * before any early return, so callers never read stale data. */
@@ -1234,7 +1234,8 @@ static enum mds_status cat_subtree_dfs(struct mds_catalogue *cat,
     /* 3. Read stripe map (regular files only). */
     chunk.has_stripe_map = 0;
     if (chunk.inode.type == MDS_FTYPE_REG) {
-        uint32_t sc = 0, su = 0, mc = 0;
+        uint32_t sc = 0, mc = 0;
+        uint64_t su = 0;
         struct mds_ds_map_entry *sm_entries = NULL;
 
         st = mds_cat_stripe_map_get(cat, fileid,
@@ -1498,7 +1499,7 @@ bool mds_cat_xattr_insert_if_absent_supported(const struct mds_catalogue *cat)
 enum mds_status mds_cat_stripe_map_get(struct mds_catalogue *cat,
                                        uint64_t fileid,
                                        uint32_t *stripe_count,
-                                       uint32_t *stripe_unit,
+                                       uint64_t *stripe_unit,
                                        uint32_t *mirror_count,
                                        struct mds_ds_map_entry **entries)
 {
@@ -1518,7 +1519,7 @@ enum mds_status mds_cat_stripe_map_put(struct mds_catalogue *cat,
                                        struct mds_cat_txn *txn,
                                        uint64_t fileid,
                                        uint32_t stripe_count,
-                                       uint32_t stripe_unit,
+                                       uint64_t stripe_unit,
                                        uint32_t mirror_count,
                                        const struct mds_ds_map_entry *entries)
 {
@@ -2198,7 +2199,7 @@ enum mds_status mds_coord_layout_grant_union(struct mds_catalogue *cat,
 
 enum mds_status mds_coord_layoutget_fused(
     struct mds_catalogue *cat, uint64_t fileid,
-    uint32_t *stripe_count, uint32_t *stripe_unit,
+    uint32_t *stripe_count, uint64_t *stripe_unit,
     uint32_t *mirror_count, struct mds_ds_map_entry **entries,
     const struct nfs4_stateid *stateid,
     uint64_t clientid, uint32_t iomode, uint64_t offset,

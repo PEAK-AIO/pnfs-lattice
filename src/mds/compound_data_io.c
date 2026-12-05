@@ -36,6 +36,7 @@
 #include "mds_metrics.h"
 #include "hpc_shared.h"
 #include "dyn_stripe.h"       /* dynamic striping: CREATE geometry, proxy I/O */
+#include "object_length.h"    /* HPC-Shared object lengths on size growth */
 #include "layout_commit_aggregator.h"  /* Phase F of docs/hpc-nto1-plan.md */
 
 
@@ -164,12 +165,12 @@ static enum mds_status op_open_hpc_wide_create(
 		return MDS_ERR_NOSPC;
 	}
 
-	uint32_t stripe_unit = cd->cfg_stripe_unit;  /* 0 -> helper default */
+	uint64_t stripe_unit = cd->cfg_stripe_unit;  /* 0 -> helper default */
 	uint8_t  pref_xport  = cd->gpudirect_required ? DS_TRANSPORT_RDMA : 0;
 	uint32_t pref_caps   = cd->gpudirect_required ? DS_CAP_GPUDIRECT : 0;
 	if (a->layout_hint.present) {
 		uint32_t hinted_count = stripe_count;
-		uint32_t hinted_unit = stripe_unit;
+		uint64_t hinted_unit = stripe_unit;
 
 		if (hpc_hint_select_geometry(&a->layout_hint.hpc,
 					     online_ds_count,
@@ -489,7 +490,7 @@ enum nfs4_status op_open(struct compound_data *cd,
 			 * per CREATE even when nothing consumed it.
 			 */
 			struct mds_ds_map_entry pre_entry;
-			uint32_t pre_pop_stripe_unit = 0;
+			uint64_t pre_pop_stripe_unit = 0;
 			memset(&pre_entry, 0, sizeof(pre_entry));
 
 			/* Create the file. */
@@ -1369,6 +1370,19 @@ deleg_grant_done:
 		atomic_fetch_add(
 			&g_branch_metrics.open_create_total_count, 1);
 	}
+
+	/*
+	 * Proxy I/O close-to-open: an opener of the file may be about
+	 * to read what another head wrote and committed.  This head's
+	 * cached read fds would serve the DS objects from its own NFS
+	 * page cache until the DS mount's attribute cache expires;
+	 * dropping them makes the next proxy READ reopen the objects,
+	 * which revalidates them on the data server (proxy_io.h).
+	 */
+	if (cd->proxy != NULL) {
+		mds_proxy_fd_cache_drop_file(cd->proxy, target_fid,
+					     MDS_PROXY_DROP_READ_FDS);
+	}
 	return NFS4_OK;
 }
 
@@ -1441,6 +1455,18 @@ enum nfs4_status op_close(struct compound_data *cd,
 	bool close_last = (close_fileid != 0 &&
 			   open_state_file_has_writers(cd->ot,
 						       close_fileid) == 0);
+
+	/*
+	 * Proxy I/O: the last opener on this head is gone, so close
+	 * the file's cached DS fds.  Closing a write fd writes its data
+	 * back and commits it on the data server (the client's own
+	 * COMMIT before CLOSE normally did that already); the next
+	 * opener's I/O reopens the objects fresh (proxy_io.h).
+	 */
+	if (close_last && cd->proxy != NULL) {
+		mds_proxy_fd_cache_drop_file(cd->proxy, close_fileid,
+					     MDS_PROXY_DROP_ALL_FDS);
+	}
 
 	if (cd->lcommit_agg != NULL && close_last) {
 		int frc = layout_commit_aggregator_flush_fileid(
@@ -1832,7 +1858,7 @@ promote_inline_to_ds(struct compound_data *cd, struct mds_inode *inode)
 	uint32_t ds_count = 0;
 	uint32_t stripe_count = 1;
 	uint32_t mirror_count = 1;
-	uint32_t stripe_unit = 65536;
+	uint64_t stripe_unit = 65536;
 	enum mds_status st;
 	enum nfs4_status nst = NFS4ERR_IO;
 
@@ -2132,7 +2158,8 @@ enum nfs4_status op_read(struct compound_data *cd,
 		    cd->proxy != NULL) {
 			{
 				struct mds_ds_map_entry *sm = NULL;
-				uint32_t sm_sc = 0, sm_su = 0, sm_mc = 0;
+				uint32_t sm_sc = 0, sm_mc = 0;
+				uint64_t sm_su = 0;
 				enum mds_status dsst;
 
 				/* NB: every out-param must be non-NULL --
@@ -2316,7 +2343,8 @@ enum nfs4_status op_write(struct compound_data *cd,
 			/* Lazy DS file creation. */
 			{
 				struct mds_ds_map_entry *sm = NULL;
-				uint32_t sm_sc = 0, sm_su = 0, sm_mc = 0;
+				uint32_t sm_sc = 0, sm_mc = 0;
+				uint64_t sm_su = 0;
 				enum mds_status dsst;
 
 				/* NB: every out-param must be non-NULL --
@@ -2435,6 +2463,12 @@ proxy_write:
 		uint64_t pre_write_size = 0;
 		struct mds_inode pw_pre;
 		bool pw_pre_valid = false;
+		/* Whether the bytes are on the data server when we reply.
+		 * The dynamic striping engine opens, writes and closes each
+		 * region object (the close writes back and commits on an NFS
+		 * mount); the fd-cached path below leaves them in this
+		 * host's page cache until a flush. */
+		bool durable = false;
 
 		if (cat_getattr(cd, cd->current_fh.fileid, &pw_pre) == MDS_OK) {
 			pre_write_size = pw_pre.size;
@@ -2453,6 +2487,7 @@ proxy_write:
 			st = dyn_stripe_proxy_write(cd->dyn, &pw_pre,
 						    a->offset, a->data,
 						    a->data_len, &written);
+			durable = (st == MDS_OK);
 		} else {
 			st = mds_proxy_write(cd->proxy, cd->cat,
 					     cd->current_fh.fileid,
@@ -2466,6 +2501,25 @@ proxy_write:
 				(int)st, (int)proxy_checks_done);
 			return mds_status_to_nfs4(st);
 }
+		/* RFC 8881 S18.32.3: the reply may not claim more stability
+		 * than the data has.  DATA_SYNC4 / FILE_SYNC4 get their
+		 * flush now; an UNSTABLE4 write is reported as such and the
+		 * client's COMMIT (op_commit) flushes it.  A failed flush
+		 * fails the WRITE: the client retries or reports the error
+		 * instead of trusting bytes that may never land. */
+		if (!durable && a->stable != UNSTABLE4) {
+			st = mds_proxy_flush_fileid(cd->proxy,
+						    cd->current_fh.fileid);
+			if (st != MDS_OK) {
+				MDS_LOG_ERROR(LOG_COMP_NFS,
+					"WRITE fileid=%llu stable=%u: flush "
+					"failed (%s)",
+					(unsigned long long)cd->current_fh.fileid,
+					(unsigned)a->stable, mds_status_str(st));
+				return mds_status_to_nfs4(st);
+			}
+			durable = true;
+		}
 
 		/* Update inode metadata after proxy write:
 		 * always bump mtime/ctime/change, extend size if needed. */
@@ -2480,6 +2534,10 @@ proxy_write:
 			st = cat_getattr(cd, cd->current_fh.fileid, &inode);
 			if (st == MDS_OK && written > 0) {
 				struct timespec now;
+				/* The size the catalogue holds now, after the
+				 * WRITEs that completed in parallel with this one
+				 * (pre_write_size predates them). */
+				uint64_t cur_size = inode.size;
 				/* POSIX: a content write by an unprivileged
 				 * caller clears SUID (and SGID when group-
 				 * exec is set).  Fold the mode update into
@@ -2508,6 +2566,18 @@ proxy_write:
 					(void)dyn_stripe_size_grew(cd->dyn, &inode,
 								   pre_write_size,
 								   new_end);
+				} else if (new_end > cur_size &&
+					   cd->olen != NULL &&
+					   object_length_applies(cd->olen, &inode)) {
+					/* Same for the stripe objects of an
+					 * HPC-Shared file (object_length.h), for
+					 * the growth this WRITE adds to the size
+					 * the catalogue holds now: a stream of
+					 * parallel WRITEs then checks each unit
+					 * once, not once per WRITE in flight. */
+					(void)object_length_size_grew(cd->olen, &inode,
+								      cur_size,
+								      new_end);
 				}
 				{
 					/* setattr always bumps ctime+change;
@@ -2543,7 +2613,7 @@ proxy_write:
 		compound_inode_invalidate(cd,
 			cd->current_fh.fileid);
 		r->count = written;
-		r->committed = 2; /* FILE_SYNC4 */
+		r->committed = durable ? FILE_SYNC4 : UNSTABLE4;
 		r->write_verf = cd->write_verf;
 	}
 
@@ -2685,8 +2755,10 @@ enum nfs4_status op_io_advise(const struct compound_data *cd,
 /* -----------------------------------------------------------------------
  * COMMIT handler (RFC 8881 S18.3)
  *
- * For proxy I/O, flushes the DS file via fsync.  For pNFS direct I/O,
- * the DS handles durability -- we return the server write verifier.
+ * For proxy I/O, flushes the file's cached DS write fds (the UNSTABLE4
+ * proxy WRITEs left their data in this host's page cache).  For pNFS
+ * direct I/O the DS handles durability -- we return the server write
+ * verifier.
  * ----------------------------------------------------------------------- */
 
 enum nfs4_status op_commit(const struct compound_data *cd,
@@ -2696,10 +2768,28 @@ enum nfs4_status op_commit(const struct compound_data *cd,
 	(void)op;
 
 	/*
-	 * For proxy I/O, the MDS writes are already durable (catalogue
-	 * commits are synchronous).  DS-side durability is handled
-	 * by the DS NFS server.  Accept COMMIT as a no-op.
-	 *
+	 * The offset/count arguments are a hint; flushing the whole
+	 * file's cached write fds covers them.  A file without cached
+	 * write fds has nothing of this head's left unflushed (the fd
+	 * cache writes back and commits on close).  A flush failure
+	 * fails the COMMIT so the client re-sends the data rather than
+	 * trusting the verifier.
+	 */
+	if (cd->proxy != NULL && cd->current_fh_set &&
+	    !is_xattr_fh(cd->current_fh.fileid)) {
+		enum mds_status st = mds_proxy_flush_fileid(
+			cd->proxy, cd->current_fh.fileid);
+
+		if (st != MDS_OK) {
+			MDS_LOG_ERROR(LOG_COMP_NFS,
+				"COMMIT fileid=%llu: flush failed (%s)",
+				(unsigned long long)cd->current_fh.fileid,
+				mds_status_str(st));
+			return mds_status_to_nfs4(st);
+		}
+	}
+
+	/*
 	 * Return the server boot epoch as the write verifier so that
 	 * clients can detect server restarts (RFC 8881 S18.3).
 	 */

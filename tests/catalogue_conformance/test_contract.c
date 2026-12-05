@@ -893,7 +893,8 @@ static void rename_over_keeps_stripes(struct ctx *c)
     struct mds_inode v, s, seen;
     struct mds_ds_map_entry in[RNM_OVER_STRIPES];
     struct mds_ds_map_entry *out = NULL;
-    uint32_t sc = 0, su = 0, mc = 0;
+    uint32_t sc = 0, mc = 0;
+    uint64_t su = 0;
     uint32_t i;
     enum mds_status st;
 
@@ -951,8 +952,8 @@ static void rename_over_keeps_stripes(struct ctx *c)
     }
     if (sc != RNM_OVER_STRIPES || su != RNM_OVER_UNIT || mc != 1 ||
         out == NULL) {
-        ctx_fail(c, "victim stripe map geometry %u x %u unit %u after "
-                 "rename-over", sc, mc, su);
+        ctx_fail(c, "victim stripe map geometry %u x %u unit %llu after "
+                 "rename-over", sc, mc, (unsigned long long)su);
     } else {
         for (i = 0; i < RNM_OVER_STRIPES; i++) {
             if (out[i].ds_id != in[i].ds_id ||

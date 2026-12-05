@@ -612,6 +612,13 @@ bool encode_res_layoutget(XDR *xdrs, const struct nfs4_result *r)
      * deviceid(16) + util(4) + first_idx(4) + pat_offset(8) +
      * fh_count(4) + per-DS (fh_len(4) + fh(MDS_NFS_FH_MAX, padded)).
      * Allocation failure surfaces as XDR encode error. */
+    /* nfl_util carries the stripe unit in its 31 low bits (RFC 5661
+     * S13.4.2).  A wider unit cannot be put on the wire: LAYOUTGET
+     * refuses such a layout before this point (layout_stripe_unit_
+     * status) and this is the second line -- never a masked value. */
+    if (lg->stripe_unit > NFS4_FILES_LAYOUT_STRIPE_UNIT_MAX) {
+        return false;
+    }
     body_cap = 64 + (size_t)lg->ds_count * (4 + MDS_NFS_FH_MAX + 4);
     body_buf = malloc(body_cap);
     if (body_buf == NULL) {
@@ -620,9 +627,11 @@ bool encode_res_layoutget(XDR *xdrs, const struct nfs4_result *r)
     xdrmem_ncreate(&body_xdrs, body_buf, (uint32_t)body_cap, XDR_ENCODE);
     {
         /* RFC 5661 S13.4.2: nfl_util encodes stripe_unit in low
-         * 31 bits, and NFL4_UFLG_COMMIT_THRU_MDS in bit 31. */
+         * 31 bits, and NFL4_UFLG_COMMIT_THRU_MDS in bit 31.  The
+         * unit was range-checked above, so the conversion is exact. */
 #define NFL4_UFLG_COMMIT_THRU_MDS 0x80000000U
-        uint32_t nfl_util = lg->stripe_unit & ~NFL4_UFLG_COMMIT_THRU_MDS;
+        uint32_t nfl_util = (uint32_t)lg->stripe_unit &
+                            ~NFL4_UFLG_COMMIT_THRU_MDS;
         uint32_t first_idx = 0;
         uint64_t pat_offset = 0;
         uint32_t fh_count = lg->ds_count;

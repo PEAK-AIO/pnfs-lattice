@@ -61,6 +61,29 @@
  *     the flag clear and fall back to the side tables. */
 #define RONDB_SCHEMA_VERSION  10
 
+/* v11: no table change.  The version row is raised to 11 by a head whose
+ *      stripe_unit_max_bytes is above 2 GiB -- the moment a stripe unit
+ *      that needs mds_stripe_maps.stripe_unit_hi can first be stored.  A
+ *      build that predates the 64-bit stripe unit never reads the high
+ *      word and would serve such a file with the low word of its unit;
+ *      the version row keeps it from starting instead ("downgrade not
+ *      supported").  A head at the default ceiling writes and accepts 10,
+ *      so older builds still start on a cluster that never stored a wide
+ *      unit.  Rollback: remove the wide files with this build, then
+ *      `mds_backend_probe --wide-units-rollback`, which refuses while a
+ *      stripe-map header above 4 GiB - 1 remains and otherwise sets the
+ *      row back to 10.
+ *      Reach of the guard: it stops a build whose start-up treats the
+ *      refused downgrade as fatal.  Builds before this release log the
+ *      refusal from the bootstrap and continue once the legacy probe
+ *      table answers (main.c's bootstrap retry loop); from this release
+ *      on the RonDB probe itself fails on a newer version row.  The
+ *      row is therefore only raised while every other registered head
+ *      has published the 64-bit stripe-unit marker
+ *      (stripe_unit_fleet.h); an older build that joins or is
+ *      restarted after the raise is an operational error. */
+#define RONDB_SCHEMA_VERSION_WIDE_UNIT  11
+
 /* -----------------------------------------------------------------------
  * Table names
  * ----------------------------------------------------------------------- */
@@ -194,6 +217,13 @@
 #define RONDB_SM_COL_STRIPE_CNT   "stripe_count"
 #define RONDB_SM_COL_STRIPE_UNIT  "stripe_unit"
 #define RONDB_SM_COL_MIRROR_CNT   "mirror_count"
+/* High 32 bits of the stripe unit (the column above holds the low 32).
+ * Nullable + dynamic, added idempotently at bootstrap like sweep_hint;
+ * NULL or absent reads as 0, so every map written before the column
+ * existed keeps its value, and a unit of 4 GiB or more is refused on a
+ * table that does not have the column yet.  A header whose two words
+ * are both 0 is corrupt and refused. */
+#define RONDB_SM_COL_STRIPE_UNIT_HI "stripe_unit_hi"
 
 /* -----------------------------------------------------------------------
  * Column names -- mds_stripe_entries (child)

@@ -259,6 +259,32 @@ static void test_hpc_pending_recovery_scan_key(void)
     unlink(path);
 }
 
+static void test_object_length_sync_key(void)
+{
+    char path[128];
+    struct mds_config cfg;
+    /* Off by default; true / 1 turn it on; refused together with the
+     * legacy wire form, accepted with auto and striped. */
+    ASSERT_EQ(write_tmp_ini("", path), 0);
+    ASSERT_EQ(mds_config_load(path, &cfg), MDS_OK);
+    ASSERT_EQ((int)cfg.object_length_sync, 0);
+    ASSERT_EQ(write_tmp_ini("object_length_sync = true\n", path), 0);
+    ASSERT_EQ(mds_config_load(path, &cfg), MDS_OK);
+    ASSERT_EQ((int)cfg.object_length_sync, 1);
+    ASSERT_EQ(write_tmp_ini("object_length_sync = 1\n"
+                            "hpc_xdr_form = striped\n", path), 0);
+    ASSERT_EQ(mds_config_load(path, &cfg), MDS_OK);
+    ASSERT_EQ((int)cfg.object_length_sync, 1);
+    ASSERT_EQ(write_tmp_ini("object_length_sync = true\n"
+                            "hpc_xdr_form = legacy\n", path), 0);
+    ASSERT_EQ(mds_config_load(path, &cfg), MDS_ERR_INVAL);
+    ASSERT_EQ(write_tmp_ini("object_length_sync = false\n"
+                            "hpc_xdr_form = legacy\n", path), 0);
+    ASSERT_EQ(mds_config_load(path, &cfg), MDS_OK);
+    ASSERT_EQ((int)cfg.object_length_sync, 0);
+    unlink(path);
+}
+
 static void test_mountd_compat_defaults(void)
 {
     char path[128];
@@ -589,6 +615,105 @@ static void test_dyn_stripe_rejects(void)
     unlink(path);
 }
 
+/* -------------------------------------------------------------------
+ * 64-bit stripe unit keys: stripe_unit_bytes against the ceiling
+ * stripe_unit_max_bytes, in either order, with every refusal.
+ * ------------------------------------------------------------------- */
+
+static void test_stripe_unit_keys(void)
+{
+    static const char *const bad[] = {
+        "stripe_unit_bytes = 0\n",
+        "stripe_unit_bytes = 64k\n",                     /* digits only */
+        "stripe_unit_bytes = 18446744073709551616\n",    /* beyond 64 bits */
+        "stripe_unit_bytes = 2147483649\n",              /* above the default ceiling */
+        "stripe_unit_bytes = 68719476736\n",             /* 64 GiB, ceiling not raised */
+        "stripe_unit_max_bytes = 0\n",
+        "stripe_unit_max_bytes = 1073741824\n",          /* below 2 GiB */
+        "stripe_unit_max_bytes = 3221225472\n",          /* not a power of two */
+        "stripe_unit_max_bytes = 2199023255552\n",       /* above 1 TiB */
+        "stripe_unit_max_bytes = 68719476736\n"
+        "stripe_unit_bytes = 6442450944\n",              /* 6 GiB: not a power of two */
+        "stripe_unit_max_bytes = 68719476736\n"
+        "stripe_unit_bytes = 137438953472\n",            /* 128 GiB above the raised ceiling */
+        "stripe_unit_max_bytes = 68719476736\n"
+        "stripe_unit_bytes = 68719476736\n"
+        "default_mirror_count = 2\n",                    /* a wide unit needs one mirror */
+        "stripe_unit_max_bytes = 68719476736\n"
+        "stripe_unit_bytes = 68719476736\n"
+        "catalogue_backend = fdb\n",                     /* 32-bit back end */
+        "stripe_unit_max_bytes = 4294967296\n"
+        "dyn_stripe_threshold_bytes = 8589934592\n"
+        "dyn_stripe_unit_bytes = 8589934592\n"
+        "dyn_stripe_hint_bytes = 0\n"
+        "dyn_stripe_lead_bytes = 0\n",                  /* dynamic unit above the ceiling */
+    };
+    char path[128];
+    struct mds_config cfg;
+
+    /* Defaults: 64 KiB unit, 2 GiB ceiling. */
+    ASSERT_EQ(write_tmp_ini("", path), 0);
+    ASSERT_EQ(mds_config_load(path, &cfg), MDS_OK);
+    ASSERT_TRUE(cfg.stripe_unit_bytes == 65536ULL);
+    ASSERT_TRUE(cfg.stripe_unit_max_bytes == (1ULL << 31));
+
+    /* Every value accepted before the change still is: the old 1 GiB
+     * maximum, and the alias. */
+    ASSERT_EQ(write_tmp_ini("stripe_unit_bytes = 1073741824\n", path), 0);
+    ASSERT_EQ(mds_config_load(path, &cfg), MDS_OK);
+    ASSERT_TRUE(cfg.stripe_unit_bytes == (1ULL << 30));
+    ASSERT_EQ(write_tmp_ini("stripe_unit = 131072\n", path), 0);
+    ASSERT_EQ(mds_config_load(path, &cfg), MDS_OK);
+    ASSERT_TRUE(cfg.stripe_unit_bytes == 131072ULL);
+
+    /* Exactly the default ceiling. */
+    ASSERT_EQ(write_tmp_ini("stripe_unit_bytes = 2147483648\n", path), 0);
+    ASSERT_EQ(mds_config_load(path, &cfg), MDS_OK);
+    ASSERT_TRUE(cfg.stripe_unit_bytes == (1ULL << 31));
+
+    /* 64 GiB with the ceiling raised, in either key order. */
+    ASSERT_EQ(write_tmp_ini(
+        "stripe_unit_bytes = 68719476736\n"
+        "stripe_unit_max_bytes = 68719476736\n", path), 0);
+    ASSERT_EQ(mds_config_load(path, &cfg), MDS_OK);
+    ASSERT_TRUE(cfg.stripe_unit_bytes == (64ULL << 30));
+    ASSERT_TRUE(cfg.stripe_unit_max_bytes == (64ULL << 30));
+    ASSERT_EQ(write_tmp_ini(
+        "stripe_unit_max_bytes = 68719476736\n"
+        "stripe_unit_bytes = 68719476736\n", path), 0);
+    ASSERT_EQ(mds_config_load(path, &cfg), MDS_OK);
+    ASSERT_TRUE(cfg.stripe_unit_bytes == (64ULL << 30));
+
+    /* The build limit, 1 TiB, is the largest ceiling and unit. */
+    ASSERT_EQ(write_tmp_ini(
+        "stripe_unit_max_bytes = 1099511627776\n"
+        "stripe_unit_bytes = 1099511627776\n", path), 0);
+    ASSERT_EQ(mds_config_load(path, &cfg), MDS_OK);
+    ASSERT_TRUE(cfg.stripe_unit_bytes == (1ULL << 40));
+
+    /* A dynamic 64 GiB unit (T = U, hint 0, lead 0) under a raised
+     * ceiling. */
+    ASSERT_EQ(write_tmp_ini(
+        "stripe_unit_max_bytes = 68719476736\n"
+        "dyn_stripe_threshold_bytes = 68719476736\n"
+        "dyn_stripe_unit_bytes = 68719476736\n"
+        "dyn_stripe_hint_bytes = 0\n"
+        "dyn_stripe_lead_bytes = 0\n", path), 0);
+    ASSERT_EQ(mds_config_load(path, &cfg), MDS_OK);
+    ASSERT_TRUE(cfg.dyn_stripe.unit_bytes == (64ULL << 30));
+
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        ASSERT_EQ(write_tmp_ini(bad[i], path), 0);
+        if (mds_config_load(path, &cfg) != MDS_ERR_INVAL) {
+            fprintf(stderr, "  accepted: %s", bad[i]);
+            test_failed = 1;
+            unlink(path);
+            return;
+        }
+    }
+    unlink(path);
+}
+
 int main(void)
 {
     fprintf(stdout, "test_config (RonDB-native)\n");
@@ -608,6 +733,8 @@ int main(void)
     RUN_TEST(test_out_of_range_rejected);
     RUN_TEST(test_rpc_listener_threads_key);
     RUN_TEST(test_hpc_pending_recovery_scan_key);
+    RUN_TEST(test_object_length_sync_key);
+    RUN_TEST(test_stripe_unit_keys);
 
     /* mountd_compat keys. */
     RUN_TEST(test_mountd_compat_defaults);

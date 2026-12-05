@@ -362,6 +362,177 @@ static void fd_cache_invalidate_one(struct fd_cache *c, uint64_t fileid,
     pthread_mutex_unlock(&c->lock);
 }
 
+/* One pinned write fd of a file, collected by fd_cache_pin_write_fds()
+ * and returned through fd_cache_release(). */
+struct fd_pin {
+    uint32_t ds_id;
+    uint32_t stripe;
+    uint32_t mirror;
+    int      fd;
+};
+
+/** Number of entries of @p fileid opened for writing, retired ones
+ *  included: a retired entry's fd stays open while a pin remains, and
+ *  a write acknowledged through it is unflushed until that close. */
+static uint32_t fd_cache_count_write_fds_locked(const struct fd_cache *c,
+                                                uint64_t fileid)
+{
+    uint32_t n = 0;
+
+    for (uint32_t b = 0; b < FD_CACHE_HASH_SZ; b++) {
+        for (const struct fd_entry *e = c->hash[b]; e != NULL;
+             e = e->hash_next) {
+            if (e->fileid == fileid && e->flags == (O_WRONLY | O_CREAT)) {
+                n++;
+            }
+        }
+    }
+    return n;
+}
+
+/** Pin up to @p cap write fds of @p fileid (retired entries included).
+ *  Every pin taken MUST be returned with fd_cache_release().
+ *  @return the number of pins taken. */
+static uint32_t fd_cache_pin_write_fds(struct fd_cache *c, uint64_t fileid,
+                                       struct fd_pin *pins, uint32_t cap)
+{
+    uint32_t n = 0;
+
+    pthread_mutex_lock(&c->lock);
+    for (uint32_t b = 0; b < FD_CACHE_HASH_SZ && n < cap; b++) {
+        for (struct fd_entry *e = c->hash[b]; e != NULL && n < cap;
+             e = e->hash_next) {
+            if (e->fileid != fileid || e->flags != (O_WRONLY | O_CREAT)) {
+                continue;
+            }
+            e->refcount++;
+            pins[n].ds_id = e->ds_id;
+            pins[n].stripe = e->stripe;
+            pins[n].mirror = e->mirror;
+            pins[n].fd = e->fd;
+            n++;
+        }
+    }
+    pthread_mutex_unlock(&c->lock);
+    return n;
+}
+
+/** fsync every cached write fd of @p fileid (see mds_proxy_flush_fileid
+ *  for the semantics).  The fds are pinned across the fsync, which runs
+ *  outside the cache lock; an fd whose fsync failed is retired so the
+ *  next write reopens the file.  Every fd is tried; the first failure
+ *  is returned. */
+static enum mds_status fd_cache_fsync_file(struct fd_cache *c, uint64_t fileid)
+{
+    struct fd_pin *pins;
+    uint32_t cap;
+    uint32_t n;
+    enum mds_status st = MDS_OK;
+
+    pthread_mutex_lock(&c->lock);
+    cap = fd_cache_count_write_fds_locked(c, fileid);
+    pthread_mutex_unlock(&c->lock);
+    if (cap == 0) {
+        return MDS_OK;
+    }
+    pins = calloc(cap, sizeof(*pins));
+    if (pins == NULL) {
+        return MDS_ERR_NOMEM;
+    }
+    /* An entry inserted since the count belongs to a write that has
+     * not been acknowledged yet; it is not this flush's business. */
+    n = fd_cache_pin_write_fds(c, fileid, pins, cap);
+    for (uint32_t i = 0; i < n; i++) {
+        const struct fd_pin *p = &pins[i];
+
+        if (fsync(p->fd) != 0) {
+            char errbuf[128];
+            /* GNU strerror_r may return a static string and leave
+             * errbuf untouched: use its return value. */
+            const char *msg = strerror_r(errno, errbuf, sizeof(errbuf));
+
+            MDS_LOG_WARN(LOG_COMP_MDS,
+                         "proxy flush: fsync of %llu_%u_%u on ds %u failed: %s",
+                         (unsigned long long)fileid, (unsigned)p->stripe,
+                         (unsigned)p->mirror, (unsigned)p->ds_id, msg);
+            st = MDS_ERR_IO;
+            fd_cache_invalidate_one(c, fileid, p->ds_id, p->stripe, p->mirror,
+                                    O_WRONLY | O_CREAT, p->fd);
+        }
+        fd_cache_release(c, fileid, p->ds_id, p->stripe, p->mirror,
+                         O_WRONLY | O_CREAT, p->fd);
+    }
+    free(pins);
+    return st;
+}
+
+/* Entries fd_cache_drop_file() closes per pass; a longer list takes
+ * another pass over what is left. */
+#define FD_DROP_BATCH 64
+
+/** One pass of fd_cache_drop_file() under the lock: retire the live
+ *  entries of @p fileid whose open mode is in @p modes.  An unpinned
+ *  entry is detached (hash and LRU) and its fd handed back in @p fds
+ *  for the caller to close; a pinned one closes at its last release.
+ *  Stops after @p cap fds.  @return the number of fds handed back. */
+static uint32_t fd_cache_detach_pass(struct fd_cache *c, uint64_t fileid,
+                                     enum mds_proxy_drop_mode modes,
+                                     int *fds, uint32_t cap)
+{
+    struct fd_entry *e;
+    uint32_t n = 0;
+
+    pthread_mutex_lock(&c->lock);
+    e = c->lru_head;
+    while (e != NULL && n < cap) {
+        struct fd_entry *next = e->lru_next;
+        bool wanted = e->fileid == fileid &&
+                      (modes == MDS_PROXY_DROP_ALL_FDS ||
+                       e->flags == O_RDONLY);
+
+        if (wanted && e->refcount == 0) {
+            fdc_lru_unlink(c, e);
+            fdc_hash_remove(c, e);
+            c->count--;
+            fds[n++] = e->fd;
+            free(e);
+        } else if (wanted) {
+            fdc_retire_locked(c, e);
+        }
+        e = next;
+    }
+    pthread_mutex_unlock(&c->lock);
+    return n;
+}
+
+/** Retire every live entry of @p fileid whose open mode is in
+ *  @p modes.  Unpinned entries are detached and closed here, outside
+ *  the lock, so a close that writes back NFS data does not stall the
+ *  cache; pinned entries close at their last release. */
+static void fd_cache_drop_file(struct fd_cache *c, uint64_t fileid,
+                               enum mds_proxy_drop_mode modes)
+{
+    int fds[FD_DROP_BATCH];
+    uint32_t n;
+
+    do {
+        n = fd_cache_detach_pass(c, fileid, modes, fds, FD_DROP_BATCH);
+        for (uint32_t i = 0; i < n; i++) {
+            if (fds[i] >= 0 && close(fds[i]) != 0) {
+                char errbuf[128];
+                const char *msg = strerror_r(errno, errbuf, sizeof(errbuf));
+
+                /* On an NFS mount close() reports the writeback
+                 * error of the data written through this fd. */
+                MDS_LOG_WARN(LOG_COMP_MDS,
+                             "proxy fd cache: close of a DS file of %llu "
+                             "failed: %s",
+                             (unsigned long long)fileid, msg);
+            }
+        }
+    } while (n == FD_DROP_BATCH);
+}
+
 /* -----------------------------------------------------------------------
  * Proxy I/O context
  * ----------------------------------------------------------------------- */
@@ -584,7 +755,7 @@ static int ds_open_write(const char *path, int extra_flags)
  * @param local_offset  Receives the DS-file-local byte offset.
  */
 static void compute_stripe_addr(uint64_t offset,
-                                uint32_t stripe_unit,
+                                uint64_t stripe_unit,
                                 uint32_t stripe_count,
                                 uint32_t *stripe_idx,
                                 uint64_t *local_offset)
@@ -621,14 +792,15 @@ static void compute_stripe_addr(uint64_t offset,
  * path in op_layoutget.
  *
  * Caller frees *entries with free() in all cases, same as the raw
- * catalogue call.
+ * catalogue call.  Exported for object_length.c, which sizes the one
+ * object of such a file on SETATTR(size).
  */
-static enum mds_status proxy_stripe_map_get(struct mds_catalogue *cat,
-                                            uint64_t fileid,
-                                            uint32_t *stripe_count,
-                                            uint32_t *stripe_unit,
-                                            uint32_t *mirror_count,
-                                            struct mds_ds_map_entry **entries)
+enum mds_status mds_proxy_stripe_map_get(struct mds_catalogue *cat,
+                                         uint64_t fileid,
+                                         uint32_t *stripe_count,
+                                         uint64_t *stripe_unit,
+                                         uint32_t *mirror_count,
+                                         struct mds_ds_map_entry **entries)
 {
     enum mds_status st;
     struct mds_inode inode;
@@ -680,7 +852,8 @@ enum mds_status mds_proxy_read(const struct mds_proxy_ctx *ctx,
                                bool *eof)
 {
     struct mds_ds_map_entry *entries = NULL;
-    uint32_t stripe_count, stripe_unit, mirror_count;
+    uint32_t stripe_count, mirror_count;
+    uint64_t stripe_unit;
     enum mds_status st;
     uint32_t total_read = 0;
     uint32_t bounded_count;
@@ -707,7 +880,7 @@ enum mds_status mds_proxy_read(const struct mds_proxy_ctx *ctx,
     }
 
     /* Look up stripe map via catalogue vtable. */
-    st = proxy_stripe_map_get(cat, fileid,
+    st = mds_proxy_stripe_map_get(cat, fileid,
                                 &stripe_count, &stripe_unit,
                                 &mirror_count, &entries);
     if (st != MDS_OK) {
@@ -737,7 +910,7 @@ enum mds_status mds_proxy_read(const struct mds_proxy_ctx *ctx,
         if (stripe_unit > 0) {
             uint64_t remaining = stripe_unit -
                 ((offset + total_read) % stripe_unit);
-            if (chunk > (uint32_t)remaining) {
+            if ((uint64_t)chunk > remaining) {
                 chunk = (uint32_t)remaining;
             }
         }
@@ -846,7 +1019,8 @@ enum mds_status mds_proxy_write(const struct mds_proxy_ctx *ctx,
                                 uint32_t *bytes_written)
 {
     struct mds_ds_map_entry *entries = NULL;
-    uint32_t stripe_count, stripe_unit, mirror_count;
+    uint32_t stripe_count, mirror_count;
+    uint64_t stripe_unit;
     enum mds_status st;
     uint32_t total_written = 0;
 
@@ -857,7 +1031,7 @@ enum mds_status mds_proxy_write(const struct mds_proxy_ctx *ctx,
     *bytes_written = 0;
 
     /* Look up stripe map via catalogue vtable. */
-    st = proxy_stripe_map_get(cat, fileid,
+    st = mds_proxy_stripe_map_get(cat, fileid,
                                 &stripe_count, &stripe_unit,
                                 &mirror_count, &entries);
     if (st != MDS_OK) {
@@ -884,7 +1058,7 @@ enum mds_status mds_proxy_write(const struct mds_proxy_ctx *ctx,
         if (stripe_unit > 0) {
             uint64_t remaining = stripe_unit -
                 ((offset + total_written) % stripe_unit);
-            if (chunk > (uint32_t)remaining) {
+            if ((uint64_t)chunk > remaining) {
                 chunk = (uint32_t)remaining;
             }
         }
@@ -1554,9 +1728,37 @@ enum mds_status mds_proxy_write_direct(const struct mds_proxy_ctx *ctx,
 }
 
     nw = pwrite(fd, data, data_len, (off_t)offset);
-    close(fd);
+    if (close(fd) != 0) {
+        /* On an NFS mount close() writes the data back and commits
+         * it on the data server; its failure is the write's failure. */
+        return MDS_ERR_IO;
+    }
 
     return (nw == (ssize_t)data_len) ? MDS_OK : MDS_ERR_IO;
+}
+
+/* -----------------------------------------------------------------------
+ * Per-file flush and fd drop (proxy WRITE stability, COMMIT, OPEN, CLOSE)
+ * ----------------------------------------------------------------------- */
+
+enum mds_status mds_proxy_flush_fileid(struct mds_proxy_ctx *ctx,
+                                       uint64_t fileid)
+{
+    if (ctx == NULL) {
+        return MDS_ERR_INVAL;
+    }
+    MDS_PHASE_SCOPE(MDS_PHASE_DS_IO);
+    return fd_cache_fsync_file(&ctx->fdc, fileid);
+}
+
+void mds_proxy_fd_cache_drop_file(struct mds_proxy_ctx *ctx, uint64_t fileid,
+                                  enum mds_proxy_drop_mode modes)
+{
+    if (ctx == NULL) {
+        return;
+    }
+    MDS_PHASE_SCOPE(MDS_PHASE_DS_IO);
+    fd_cache_drop_file(&ctx->fdc, fileid, modes);
 }
 
 /* -----------------------------------------------------------------------
@@ -1577,13 +1779,14 @@ static int open_ds_file_ex(const struct mds_proxy_ctx *ctx,
                            uint64_t fileid, uint64_t offset,
                            int open_flags,
                            const struct mds_ds_map_entry *pre_entries,
-                           uint32_t pre_sc, uint32_t pre_su, uint32_t pre_mc,
+                           uint32_t pre_sc, uint64_t pre_su, uint32_t pre_mc,
                            uint32_t *out_stripe_idx,
                            uint64_t *out_local_offset)
 {
     struct mds_ds_map_entry *fetched = NULL;
     const struct mds_ds_map_entry *entries;
-    uint32_t stripe_count, stripe_unit, mirror_count;
+    uint32_t stripe_count, mirror_count;
+    uint64_t stripe_unit;
     uint32_t stripe_idx, entry_idx;
     uint64_t local_offset;
     const char *mount;
@@ -1596,7 +1799,7 @@ static int open_ds_file_ex(const struct mds_proxy_ctx *ctx,
         stripe_unit = pre_su;
         mirror_count = pre_mc;
     } else {
-        enum mds_status st = proxy_stripe_map_get(
+        enum mds_status st = mds_proxy_stripe_map_get(
             cat, fileid, &stripe_count, &stripe_unit,
             &mirror_count, &fetched);
         if (st != MDS_OK) { return -1; }
@@ -1662,7 +1865,8 @@ enum mds_status mds_proxy_allocate(const struct mds_proxy_ctx *ctx,
                                    uint64_t length)
 {
     struct mds_ds_map_entry *entries = NULL;
-    uint32_t stripe_count, stripe_unit, mirror_count;
+    uint32_t stripe_count, mirror_count;
+    uint64_t stripe_unit;
     uint32_t stripe_idx, m;
     uint64_t local_offset;
     enum mds_status st;
@@ -1671,7 +1875,7 @@ enum mds_status mds_proxy_allocate(const struct mds_proxy_ctx *ctx,
         return MDS_ERR_INVAL;
 }
 
-    st = proxy_stripe_map_get(cat, fileid,
+    st = mds_proxy_stripe_map_get(cat, fileid,
                                  &stripe_count, &stripe_unit,
                                  &mirror_count, &entries);
     if (st != MDS_OK) {
@@ -1735,7 +1939,8 @@ enum mds_status mds_proxy_deallocate(const struct mds_proxy_ctx *ctx,
                                      uint64_t length)
 {
     struct mds_ds_map_entry *entries = NULL;
-    uint32_t stripe_count, stripe_unit, mirror_count;
+    uint32_t stripe_count, mirror_count;
+    uint64_t stripe_unit;
     uint32_t stripe_idx, m;
     uint64_t local_offset;
     enum mds_status st;
@@ -1744,7 +1949,7 @@ enum mds_status mds_proxy_deallocate(const struct mds_proxy_ctx *ctx,
         return MDS_ERR_INVAL;
 }
 
-    st = proxy_stripe_map_get(cat, fileid,
+    st = mds_proxy_stripe_map_get(cat, fileid,
                                  &stripe_count, &stripe_unit,
                                  &mirror_count, &entries);
     if (st != MDS_OK) {
@@ -2025,7 +2230,7 @@ static int proxy_seek_unit(const struct mds_proxy_ctx *ctx,
 
 /* Exclusive end of the stripe unit containing @current, clamped to
  * the logical file size. */
-static uint64_t proxy_seek_unit_end(uint64_t current, uint32_t stripe_unit,
+static uint64_t proxy_seek_unit_end(uint64_t current, uint64_t stripe_unit,
                                     uint64_t logical_size)
 {
     uint64_t stripe_bytes = (stripe_unit == 0) ? logical_size - current :
@@ -2047,7 +2252,8 @@ enum mds_status mds_proxy_seek(const struct mds_proxy_ctx *ctx,
                                bool *eof)
 {
     struct mds_ds_map_entry *entries = NULL;
-    uint32_t stripe_count, stripe_unit, mirror_count;
+    uint32_t stripe_count, mirror_count;
+    uint64_t stripe_unit;
     enum mds_status st;
     uint64_t current;
     uint64_t *next_alloc = NULL;
@@ -2063,7 +2269,7 @@ enum mds_status mds_proxy_seek(const struct mds_proxy_ctx *ctx,
         return MDS_OK;
     }
 
-    st = proxy_stripe_map_get(cat, fileid,
+    st = mds_proxy_stripe_map_get(cat, fileid,
                               &stripe_count, &stripe_unit,
                               &mirror_count, &entries);
     if (st != MDS_OK) {
@@ -2300,14 +2506,15 @@ enum mds_status mds_proxy_flush_file(const struct mds_proxy_ctx *ctx,
                                      uint64_t fileid)
 {
     struct mds_ds_map_entry *entries = NULL;
-    uint32_t stripe_count = 0, stripe_unit = 0, mirror_count = 0;
+    uint32_t stripe_count = 0, mirror_count = 0;
+    uint64_t stripe_unit = 0;
     enum mds_status st;
 
     if (ctx == NULL || cat == NULL) {
         return MDS_ERR_INVAL;
     }
 
-    st = proxy_stripe_map_get(cat, fileid,
+    st = mds_proxy_stripe_map_get(cat, fileid,
                               &stripe_count, &stripe_unit,
                               &mirror_count, &entries);
     if (st != MDS_OK) {
@@ -2837,6 +3044,66 @@ enum mds_status mds_proxy_mount_path(const struct mds_proxy_ctx *ctx,
 }
 
 /*
+ * Make a DS object at least @p length bytes long without writing a byte
+ * (fallocate(2), mode 0, over the last byte of that length): see
+ * proxy_io.h.  NFSv3 and NFSv4.0/4.1 mounts have no allocate and
+ * answer MDS_ERR_NOSUPPORT.
+ */
+enum mds_status mds_proxy_extend_ds_file(const struct mds_proxy_ctx *ctx,
+                                         uint32_t ds_id,
+                                         uint64_t fileid,
+                                         uint32_t stripe,
+                                         uint32_t mirror,
+                                         uint64_t length)
+{
+    const char *mount;
+    char file_path[MDS_MAX_PATH];
+    int fd;
+    enum mds_status st = MDS_OK;
+
+    if (ctx == NULL || length > (uint64_t)INT64_MAX) {
+        return MDS_ERR_INVAL;
+    }
+
+    MDS_PHASE_SCOPE(MDS_PHASE_DS_IO);
+
+    mount = find_mount(ctx, ds_id);
+    if (mount == NULL) {
+        return MDS_ERR_NOTFOUND;
+    }
+    if (build_ds_path(file_path, sizeof(file_path), mount,
+                      fileid, stripe, mirror) != 0) {
+        return MDS_ERR_IO;
+    }
+    fd = open(file_path, O_WRONLY);
+    if (fd < 0) {
+        return (errno == ENOENT || errno == ESTALE) ? MDS_ERR_NOTFOUND
+                                                    : MDS_ERR_IO;
+    }
+    /* The raw syscall, not posix_fallocate(): glibc emulates the latter
+     * on a file system without fallocate by WRITING zero bytes through
+     * the range, the one thing this function exists to avoid. */
+    if (length > 0U && fallocate(fd, 0, (off_t)(length - 1U), 1) != 0) {
+        switch (errno) {
+        case EOPNOTSUPP:
+        case ENOSYS:
+            st = MDS_ERR_NOSUPPORT;
+            break;
+        case ENOSPC:
+            st = MDS_ERR_NOSPC;
+            break;
+        default:
+            st = MDS_ERR_IO;
+            break;
+        }
+    }
+    if (close(fd) != 0 && st == MDS_OK) {
+        st = MDS_ERR_IO;
+    }
+    return st;
+}
+
+/*
  * Set the length of a DS object exactly (truncate(2)): growing it
  * creates a sparse tail that reads as zeros, shrinking it discards
  * bytes.  Callers decide the policy (dyn_stripe.c only ever grows an
@@ -2872,6 +3139,48 @@ enum mds_status mds_proxy_truncate_ds_file_to(const struct mds_proxy_ctx *ctx,
         return (errno == ENOENT || errno == ESTALE) ? MDS_ERR_NOTFOUND
                                                     : MDS_ERR_IO;
     }
+    return MDS_OK;
+}
+
+enum mds_status mds_proxy_ds_file_length(const struct mds_proxy_ctx *ctx,
+                                         uint32_t ds_id,
+                                         uint64_t fileid,
+                                         uint32_t stripe,
+                                         uint32_t mirror,
+                                         uint64_t *length)
+{
+    const char *mount;
+    char file_path[MDS_MAX_PATH];
+    struct statx stx;
+
+    if (ctx == NULL || length == NULL) {
+        return MDS_ERR_INVAL;
+    }
+    *length = 0;
+
+    MDS_PHASE_SCOPE(MDS_PHASE_DS_IO);
+
+    mount = find_mount(ctx, ds_id);
+    if (mount == NULL) {
+        return MDS_ERR_NOTFOUND;
+    }
+    if (build_ds_path(file_path, sizeof(file_path), mount,
+                      fileid, stripe, mirror) != 0) {
+        return MDS_ERR_IO;
+    }
+    /* AT_STATX_FORCE_SYNC: the NFS client revalidates (one GETATTR)
+     * instead of answering from its attribute cache, which would still
+     * show the length from before a pNFS client's direct writes. */
+    memset(&stx, 0, sizeof(stx));
+    if (statx(AT_FDCWD, file_path, AT_STATX_FORCE_SYNC, STATX_SIZE,
+              &stx) != 0) {
+        return (errno == ENOENT || errno == ESTALE) ? MDS_ERR_NOTFOUND
+                                                    : MDS_ERR_IO;
+    }
+    if ((stx.stx_mask & STATX_SIZE) == 0U) {
+        return MDS_ERR_IO;
+    }
+    *length = stx.stx_size;
     return MDS_OK;
 }
 

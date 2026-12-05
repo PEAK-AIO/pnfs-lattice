@@ -200,6 +200,13 @@ static void test_inode_round_trip(void)
         ASSERT_TRUE(fdb_inode_decode(buf, len, &out));
         ASSERT_EQ(out.type, t);
     }
+
+    /* The largest stripe unit the 4-byte field can carry round-trips. */
+    fill_inode(&in);
+    in.stripe_unit = (uint64_t)UINT32_MAX;
+    ASSERT_TRUE(fdb_inode_encode(&in, buf, sizeof(buf), &len));
+    ASSERT_TRUE(fdb_inode_decode(buf, len, &out));
+    ASSERT_TRUE(inode_equal(&in, &out));
 }
 
 static void test_inode_encode_rejects(void)
@@ -222,6 +229,13 @@ static void test_inode_encode_rejects(void)
     ASSERT_TRUE(!fdb_inode_encode(&in, buf, sizeof(buf), &len));
     fill_inode(&in);
     in.ctime.tv_nsec = -1;
+    ASSERT_TRUE(!fdb_inode_encode(&in, buf, sizeof(buf), &len));
+    /* A stripe unit that does not fit the 4-byte field is refused,
+     * never stored truncated (64-bit units are RonDB/memdb only). */
+    fill_inode(&in);
+    in.stripe_unit = (uint64_t)UINT32_MAX + 1U;
+    ASSERT_TRUE(!fdb_inode_encode(&in, buf, sizeof(buf), &len));
+    in.stripe_unit = 64ULL << 30;
     ASSERT_TRUE(!fdb_inode_encode(&in, buf, sizeof(buf), &len));
     /* Buffer too small: nothing written, refused. */
     fill_inode(&in);

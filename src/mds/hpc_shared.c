@@ -196,7 +196,7 @@ enum mds_status hpc_shared_xattr_synthesize_value(struct compound_data *cd,
 
 static bool hpc_pending_map_is_complete(
     uint32_t stripe_count,
-    uint32_t stripe_unit,
+    uint64_t stripe_unit,
     uint32_t mirror_count,
     const struct mds_ds_map_entry *entries)
 {
@@ -326,7 +326,7 @@ enum mds_status hpc_shared_recover_pending(
     struct mds_ds_map_entry *entries = NULL;
     struct mds_inode visible_inode;
     uint32_t stripe_count = 0;
-    uint32_t stripe_unit = 0;
+    uint64_t stripe_unit = 0;
     uint32_t mirror_count = 0;
     enum mds_status st;
 
@@ -569,10 +569,11 @@ static enum mds_status hpc_wide_create_commit(
     if (st != MDS_OK) {
         MDS_LOG_WARN(LOG_COMP_MDS,
             "hpc wide-create '%s' parent=%llu fileid=%llu: catalogue "
-            "commit failed (st=%d sc=%u su=%u discard=%d)",
+            "commit failed (st=%d sc=%u su=%llu discard=%d)",
             name, (unsigned long long)parent_fileid,
             (unsigned long long)child->fileid, (int)st,
-            (unsigned)batch->stripe_count, (unsigned)batch->stripe_unit,
+            (unsigned)batch->stripe_count,
+            (unsigned long long)batch->stripe_unit,
             safe_to_discard ? 1 : 0);
         if (safe_to_discard) {
             hpc_create_gc_enqueue_entries(cat, child->fileid, batch);
@@ -592,7 +593,7 @@ enum mds_status hpc_shared_create_wide_layout(
     uint64_t                gid,
     uint32_t                stripe_count,
     uint32_t                mirror_count,
-    uint32_t                stripe_unit,
+    uint64_t                stripe_unit,
     uint8_t                 required_transport,
     uint8_t                 preferred_transport,
     uint32_t                preferred_caps,
@@ -636,11 +637,11 @@ enum mds_status hpc_shared_create_wide_layout(
     if (st != MDS_OK) {
         MDS_LOG_WARN(LOG_COMP_MDS,
             "hpc wide-create '%s' parent=%llu fileid=%llu: DS pre-warm "
-            "batch failed (st=%d sc=%u mc=%u su=%u)",
+            "batch failed (st=%d sc=%u mc=%u su=%llu)",
             name, (unsigned long long)parent_fileid,
             (unsigned long long)child.fileid, (int)st,
             (unsigned)stripe_count, (unsigned)mirror_count,
-            (unsigned)stripe_unit);
+            (unsigned long long)stripe_unit);
         return st;
     }
 
@@ -705,7 +706,7 @@ enum mds_status hpc_hint_decode_xdr_body(const void *buf, uint32_t buf_len,
 bool hpc_hint_select_geometry(const struct pnfs_hpc_hint *hint,
                               uint32_t online_ds_count,
                               uint32_t *stripe_count,
-                              uint32_t *stripe_unit)
+                              uint64_t *stripe_unit)
 {
     if (hint == NULL || stripe_count == NULL || stripe_unit == NULL) {
         return false;

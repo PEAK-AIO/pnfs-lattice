@@ -46,7 +46,7 @@ enum mds_status placement_select_rr_at2(
     uint32_t ds_count,
     uint32_t *stripe_count,
     uint32_t mirror_count,
-    uint32_t stripe_unit,
+    uint64_t stripe_unit,
     uint64_t start_key,
     struct mds_ds_map_entry *entries)
 {
@@ -139,7 +139,7 @@ enum mds_status placement_select2(const struct mds_ds_info *ds_list,
                                   uint32_t ds_count,
                                   uint32_t *stripe_count,
                                   uint32_t mirror_count,
-                                  uint32_t stripe_unit,
+                                  uint64_t stripe_unit,
                                   struct mds_ds_map_entry *entries)
 {
     uint32_t sc;
@@ -168,7 +168,7 @@ enum mds_status placement_select(const struct mds_ds_info *ds_list,
                                  uint32_t ds_count,
                                  uint32_t stripe_count,
                                  uint32_t mirror_count,
-                                 uint32_t stripe_unit,
+                                 uint64_t stripe_unit,
                                  struct mds_ds_map_entry *entries)
 {
     /* Legacy wrapper: the effective (possibly degraded) stripe count
@@ -257,7 +257,7 @@ enum mds_status placement_select_ex2(enum mds_placement_policy policy,
                                      uint32_t ds_count,
                                      uint32_t *stripe_count,
                                      uint32_t mirror_count,
-                                     uint32_t stripe_unit,
+                                     uint64_t stripe_unit,
                                      struct mds_ds_map_entry *entries)
 {
     uint32_t sc;
@@ -477,7 +477,7 @@ enum mds_status placement_select_ex(enum mds_placement_policy policy,
                                     uint32_t ds_count,
                                     uint32_t stripe_count,
                                     uint32_t mirror_count,
-                                    uint32_t stripe_unit,
+                                    uint64_t stripe_unit,
                                     struct mds_ds_map_entry *entries)
 {
     /* Legacy wrapper: discards the effective stripe count.  New

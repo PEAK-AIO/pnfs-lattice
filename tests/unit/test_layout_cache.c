@@ -124,7 +124,8 @@ static void test_invalid_args(void)
 
     ASSERT_EQ(layout_cache_init(16, &lc), 0);
 
-    uint32_t sc = 0, su = 0, mc = 0;
+    uint32_t sc = 0, mc = 0;
+    uint64_t su = 0;
     struct mds_ds_map_entry *out = NULL;
     /* get: NULL outputs and NULL cache */
     ASSERT_EQ(layout_cache_get(NULL, 1, &sc, &su, &mc, &out), -1);
@@ -171,7 +172,8 @@ static void test_miss_on_empty(void)
     struct layout_cache *lc = NULL;
     ASSERT_EQ(layout_cache_init(16, &lc), 0);
 
-    uint32_t sc = 99, su = 99, mc = 99;
+    uint32_t sc = 99, mc = 99;
+    uint64_t su = 99;
     struct mds_ds_map_entry *out = (void *)(uintptr_t)0xdeadbeef;
     ASSERT_EQ(layout_cache_get(lc, 42, &sc, &su, &mc, &out), -1);
     /* On miss, no allocation happens.  We don't spec the values of
@@ -201,7 +203,8 @@ static void test_put_get_round_trip(void)
     fill_entries(input, /*fileid=*/100, /*sc=*/4, /*mc=*/2);
     ASSERT_EQ(layout_cache_put(lc, 100, 4, 1U << 20, 2, input), 0);
 
-    uint32_t sc = 0, su = 0, mc = 0;
+    uint32_t sc = 0, mc = 0;
+    uint64_t su = 0;
     struct mds_ds_map_entry *out = NULL;
     ASSERT_EQ(layout_cache_get(lc, 100, &sc, &su, &mc, &out), 0);
     ASSERT_EQ(sc, 4u);
@@ -240,7 +243,8 @@ static void test_put_replaces_existing(void)
     ASSERT_EQ(layout_cache_put(lc, 5, 4, 1U << 20, 2, second), 0);
 
     /* Verify the replacement is what we get back. */
-    uint32_t sc = 0, su = 0, mc = 0;
+    uint32_t sc = 0, mc = 0;
+    uint64_t su = 0;
     struct mds_ds_map_entry *out = NULL;
     ASSERT_EQ(layout_cache_get(lc, 5, &sc, &su, &mc, &out), 0);
     ASSERT_EQ(sc, 4u);
@@ -273,7 +277,8 @@ static void test_invalidate(void)
     e.ds_id = 7;
     ASSERT_EQ(layout_cache_put(lc, 99, 1, 65536, 1, &e), 0);
 
-    uint32_t sc, su, mc;
+    uint32_t sc, mc;
+    uint64_t su;
     struct mds_ds_map_entry *out = NULL;
     ASSERT_EQ(layout_cache_get(lc, 99, &sc, &su, &mc, &out), 0);
     free(out);
@@ -347,7 +352,8 @@ static void test_get_returns_owned_copy(void)
     fill_entries(input, 7, 2, 1);
     ASSERT_EQ(layout_cache_put(lc, 7, 2, 65536, 1, input), 0);
 
-    uint32_t sc, su, mc;
+    uint32_t sc, mc;
+    uint64_t su;
     struct mds_ds_map_entry *out = NULL;
     ASSERT_EQ(layout_cache_get(lc, 7, &sc, &su, &mc, &out), 0);
     ASSERT_TRUE(out != NULL);
@@ -387,7 +393,8 @@ static void test_large_stripe_count(void)
               0);
     free(input);
 
-    uint32_t sc = 0, su = 0, mc = 0;
+    uint32_t sc = 0, mc = 0;
+    uint64_t su = 0;
     struct mds_ds_map_entry *out = NULL;
     ASSERT_EQ(layout_cache_get(lc, 0xC0DE, &sc, &su, &mc, &out), 0);
     ASSERT_EQ(sc, big);
@@ -437,7 +444,8 @@ static void test_clear(void)
     ASSERT_EQ(st.evictions, 0u);
 
     /* All previously cached fileids must miss. */
-    uint32_t sc, su, mc;
+    uint32_t sc, mc;
+    uint64_t su;
     struct mds_ds_map_entry *out = NULL;
     for (uint64_t fid = 1; fid <= 32; fid++) {
         out = NULL;
@@ -499,7 +507,8 @@ static void *conc_worker(void *p)
         int op = rand_r(&seed) % 4;
 
         if (op == 0) {
-            uint32_t sc, su, mc;
+            uint32_t sc, mc;
+            uint64_t su;
             struct mds_ds_map_entry *out = NULL;
             int rc = layout_cache_get(arg->lc, fid,
                                       &sc, &su, &mc, &out);

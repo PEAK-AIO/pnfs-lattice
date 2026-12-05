@@ -151,6 +151,21 @@ bool mds_proxy_is_mounted(const struct mds_proxy_ctx *ctx, uint32_t ds_id);
 
 struct mds_catalogue;
 
+/**
+ * The stripe map the proxy I/O paths address a file by: the catalogue
+ * row when the file has one, else the one-entry map synthesised from
+ * an inline single-stripe inode (MDS_IFLAG_INLINE_STRIPE, whose DS
+ * entry lives on the inode row).  Same contract as
+ * mds_cat_stripe_map_get(): the caller frees @p entries with free();
+ * MDS_ERR_NOTFOUND when the file has neither.
+ */
+enum mds_status mds_proxy_stripe_map_get(struct mds_catalogue *cat,
+                                         uint64_t fileid,
+                                         uint32_t *stripe_count,
+                                         uint64_t *stripe_unit,
+                                         uint32_t *mirror_count,
+                                         struct mds_ds_map_entry **entries);
+
 /* -----------------------------------------------------------------------
  * Proxy READ / WRITE
  * ----------------------------------------------------------------------- */
@@ -358,9 +373,14 @@ uint32_t mds_proxy_ensure_ds_file_fh_batch(
  * Write data directly to a DS file (no stripe-map lookup).
  *
  * Used during inline-to-DS promotion where the stripe map does not
- * yet exist in the catalogue.
+ * yet exist in the catalogue, by the dynamic striping engine and by
+ * the object-length sentinels.  Opens, writes and closes the file: on
+ * a kernel NFS mount the close writes the data back and commits it,
+ * so MDS_OK means the bytes are on the data server.
  *
- * @return MDS_OK, MDS_ERR_NOTFOUND (ds_id not mounted), MDS_ERR_IO.
+ * @return MDS_OK, MDS_ERR_NOTFOUND (ds_id not mounted), MDS_ERR_IO
+ *         (open, short write, or a close that reported a writeback
+ *         error).
  */
 enum mds_status mds_proxy_write_direct(const struct mds_proxy_ctx *ctx,
                                         uint32_t ds_id,
@@ -370,6 +390,59 @@ enum mds_status mds_proxy_write_direct(const struct mds_proxy_ctx *ctx,
                                         uint64_t offset,
                                         const void *data,
                                         uint32_t data_len);
+
+/* -----------------------------------------------------------------------
+ * Per-file flush and fd drop
+ *
+ * The proxy READ/WRITE paths keep the DS backing files open in an fd
+ * cache.  On a kernel NFS mount of the DS a pwrite() through such an fd
+ * lands in THIS host's page cache: the data reaches the data server
+ * when the NFS client writes it back (fsync, close, or its own timer),
+ * and a read of the same object through a cached fd on ANOTHER head
+ * is served from that head's page cache until its attribute cache
+ * revalidates (nfs(5) actimeo; close-to-open on a fresh open()).
+ * ----------------------------------------------------------------------- */
+
+/**
+ * Make the bytes written through this context's cached write fds of
+ * @p fileid durable: fsync each of them, which writes the pages back
+ * and COMMITs them on the data server.  A DS file the cache has
+ * already closed needs no work: the NFS client writes back and commits
+ * on close.  Serves WRITE with DATA_SYNC4/FILE_SYNC4 and COMMIT; a
+ * reader on another head that opens the file after this returns sees
+ * the data.  Covers the writes acknowledged before the call.
+ *
+ * @return MDS_OK (nothing cached counts as success), MDS_ERR_INVAL,
+ *         MDS_ERR_NOMEM, MDS_ERR_IO when an fsync failed (every cached
+ *         fd is still tried; a failed one is dropped so the next write
+ *         reopens the file).
+ *
+ * Thread safety: safe with concurrent proxy I/O on the file; the fds
+ * are pinned across the fsync and never closed under an I/O in flight.
+ */
+enum mds_status mds_proxy_flush_fileid(struct mds_proxy_ctx *ctx,
+                                       uint64_t fileid);
+
+/** Which cached fds of a file mds_proxy_fd_cache_drop_file() drops. */
+enum mds_proxy_drop_mode {
+    MDS_PROXY_DROP_READ_FDS = 0,  /**< O_RDONLY entries only. */
+    MDS_PROXY_DROP_ALL_FDS  = 1,  /**< Read and write entries. */
+};
+
+/**
+ * Drop the cached fds of @p fileid selected by @p modes so the next
+ * proxy I/O reopens the DS backing files.  On a kernel NFS mount the
+ * reopen is a close-to-open revalidation: the NFS client fetches the
+ * file's attributes and discards the pages the data server has since
+ * changed, so a read on this head sees what another head wrote and
+ * committed.  Closing a write fd writes its data back and commits it.
+ * OPEN drops the read fds; the last CLOSE on a head drops all.
+ *
+ * An fd pinned by an I/O in flight closes when that I/O releases it.
+ * NULL-safe.
+ */
+void mds_proxy_fd_cache_drop_file(struct mds_proxy_ctx *ctx, uint64_t fileid,
+                                  enum mds_proxy_drop_mode modes);
 
 /**
  * Read data directly from a DS file (no stripe-map lookup).
@@ -474,6 +547,30 @@ enum mds_status mds_proxy_link_ds_file(const struct mds_proxy_ctx *ctx,
                                        uint64_t dst_fileid, uint32_t dst_stripe,
                                        uint32_t dst_mirror);
 
+/**
+ * Make a DS data file at least @p length bytes long without writing a
+ * byte: fallocate(2) with mode 0 over the last byte of that length,
+ * which allocates (as zeros) only what is not there and extends the
+ * end when the file is shorter; bytes already in the file are never
+ * touched, and a longer file keeps its length.  Lets the dynamic
+ * striping engine size an object where a sentinel byte may not be
+ * written (dyn_stripe.c), when the DS mount offers it: NFSv4.2
+ * (ALLOCATE) and local file systems do, NFSv3 and NFSv4.0/4.1 mounts
+ * answer MDS_ERR_NOSUPPORT and the caller does without.
+ *
+ * @return MDS_OK; MDS_ERR_NOSUPPORT when the mount cannot allocate;
+ *         MDS_ERR_NOTFOUND when the DS is not mounted or the file is
+ *         not there; MDS_ERR_NOSPC; MDS_ERR_IO (open, allocate, or a
+ *         close that reported a writeback error); MDS_ERR_INVAL for
+ *         a length above INT64_MAX.
+ */
+enum mds_status mds_proxy_extend_ds_file(const struct mds_proxy_ctx *ctx,
+                                         uint32_t ds_id,
+                                         uint64_t fileid,
+                                         uint32_t stripe,
+                                         uint32_t mirror,
+                                         uint64_t length);
+
 /** Set a DS data file to exactly @p length bytes (grow = sparse tail). */
 enum mds_status mds_proxy_truncate_ds_file_to(const struct mds_proxy_ctx *ctx,
                                               uint32_t ds_id,
@@ -481,6 +578,17 @@ enum mds_status mds_proxy_truncate_ds_file_to(const struct mds_proxy_ctx *ctx,
                                               uint32_t stripe,
                                               uint32_t mirror,
                                               uint64_t length);
+
+/** Length of a DS data file as the data server reports it now (one
+ *  GETATTR: statx with AT_STATX_FORCE_SYNC through the mount, not the
+ *  mount's attribute cache).  MDS_ERR_NOTFOUND when the DS is not
+ *  mounted here or the object does not exist, MDS_ERR_IO otherwise. */
+enum mds_status mds_proxy_ds_file_length(const struct mds_proxy_ctx *ctx,
+                                         uint32_t ds_id,
+                                         uint64_t fileid,
+                                         uint32_t stripe,
+                                         uint32_t mirror,
+                                         uint64_t *length);
 
 /** Copy the registered mount path of @p ds_id into @p buf (NUL
  *  terminated).  MDS_ERR_NOTFOUND when the DS is not mounted here,

@@ -3019,7 +3019,7 @@ static enum mds_status batch_place(
     const struct ds_prealloc_batch_request *req,
     const struct mds_ds_info *ds_list,
     uint32_t ds_count,
-    uint32_t stripe_unit,
+    uint64_t stripe_unit,
     uint64_t fileid,
     struct mds_ds_map_entry *entries)
 {
@@ -3109,7 +3109,7 @@ enum mds_status ds_prealloc_batch(
     struct mds_ds_info *ds_list = NULL;
     struct mds_ds_map_entry *entries = NULL;
     uint32_t ds_count = 0, n;
-    uint32_t stripe_unit;
+    uint64_t stripe_unit;
     uint64_t fileid = 0;
     enum mds_status st;
 

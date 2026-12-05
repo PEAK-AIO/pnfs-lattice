@@ -42,6 +42,7 @@
 #include "layout_recall.h"  /* Mark Q5: recall layouts on truncate / unlink */
 #include "mds_op_metrics.h" /* Wave 6 T6.5: time the final-unlink recall */
 #include "dyn_stripe.h"     /* dynamic striping: final-unlink release */
+#include "object_length.h"  /* HPC-Shared object lengths on SETATTR(size) */
 
 #define ACCESS4_READ    0x00000001
 #define ACCESS4_LOOKUP  0x00000002
@@ -1180,6 +1181,57 @@ enum nfs4_status op_setattr(struct compound_data *cd,
 		compound_recall_dir_delegations(cd, cd->current_fh.fileid);
 	}
 
+	/*
+	 * A shrinking SETATTR(size) sizes the objects BEFORE the
+	 * catalogue takes the smaller size (dyn_stripe.h,
+	 * object_length.h).  The two can only be done one after the
+	 * other, and the safe order is objects first: an object shorter
+	 * than the catalogue size reads as zeros, an object longer than
+	 * it hands the cut bytes back once the file is extended again.
+	 * An object that cannot be sized (its DS is not mounted here or
+	 * cannot be reached) fails the SETATTR with NFS4ERR_DELAY and
+	 * leaves the size unchanged; the client retries.  A grow stays
+	 * catalogue-first and best effort below: the objects only ever
+	 * get longer, and the catalogue size is the authority.
+	 */
+	bool objects_sized = false;
+
+	if ((sa_mask & MDS_ATTR_SIZE) != 0 &&
+	    (cd->dyn != NULL || cd->olen != NULL)) {
+		enum mds_status shrink_st = MDS_OK;
+
+		if (!sa_pre_valid) {
+			sa_pre_valid = (compound_inode_get(
+				cd, cd->current_fh.fileid,
+				&sa_pre_inode) == MDS_OK);
+		}
+		if (sa_pre_valid && sa_pre_inode.type == MDS_FTYPE_REG &&
+		    sa_attrs.size < sa_pre_inode.size) {
+			if (cd->dyn != NULL &&
+			    dyn_flags_marked(sa_pre_inode.flags)) {
+				shrink_st = dyn_stripe_truncate(
+					cd->dyn, &sa_pre_inode, sa_attrs.size);
+				objects_sized = true;
+			} else if (cd->olen != NULL &&
+				   object_length_applies(cd->olen,
+							 &sa_pre_inode)) {
+				shrink_st = object_length_set(
+					cd->olen, &sa_pre_inode, sa_attrs.size);
+				objects_sized = true;
+			}
+		}
+		if (shrink_st != MDS_OK) {
+			MDS_LOG_WARN(LOG_COMP_NFS,
+				"SETATTR fileid=%llu size %llu -> %llu: objects "
+				"not sized (%s); size unchanged, client retries",
+				(unsigned long long)cd->current_fh.fileid,
+				(unsigned long long)sa_pre_inode.size,
+				(unsigned long long)sa_attrs.size,
+				mds_status_str(shrink_st));
+			return NFS4ERR_DELAY;
+		}
+	}
+
 	st = cat_setattr(cd, cd->current_fh.fileid,
 			 &sa_attrs, sa_mask);
 	/* Invalidate snapshot BEFORE post-mutation re-read. */
@@ -1210,22 +1262,32 @@ enum nfs4_status op_setattr(struct compound_data *cd,
 					      cd->current_fh.fileid);
 	}
 	/*
-	 * Dynamic striping: a size change on a marked inode is carried
-	 * to the region objects (dyn_stripe.h) once the catalogue holds
-	 * the new size, so bytes past the new end are discarded and a
-	 * later extension reads zeros.  Best effort: a DS that cannot be
-	 * reached is logged by the engine; the catalogue size is the
-	 * authority either way.
+	 * A growing SETATTR(size): the objects follow once the catalogue
+	 * holds the new size (a shrink sized them above), so a later read
+	 * of the extension finds zeros, not a short object.  Best effort:
+	 * a DS that cannot be reached is logged by the engine; the
+	 * catalogue size is the authority either way.  Dynamic striping
+	 * (dyn_stripe.h) and the stripe objects of HPC-Shared and inline
+	 * single-stripe files (object_length.h, when object_length_sync
+	 * is on) get the same treatment.
 	 */
-	if (st == MDS_OK && cd->dyn != NULL &&
+	if (st == MDS_OK && !objects_sized &&
+	    (cd->dyn != NULL || cd->olen != NULL) &&
 	    (op->arg.setattr.mask & MDS_ATTR_SIZE) != 0) {
-		struct mds_inode dyn_post;
+		struct mds_inode size_post;
 
-		if (cat_getattr(cd, cd->current_fh.fileid, &dyn_post) == MDS_OK &&
-		    dyn_post.type == MDS_FTYPE_REG &&
-		    dyn_flags_marked(dyn_post.flags)) {
-			(void)dyn_stripe_truncate(cd->dyn, &dyn_post,
-						  dyn_post.size);
+		if (cat_getattr(cd, cd->current_fh.fileid, &size_post) == MDS_OK &&
+		    size_post.type == MDS_FTYPE_REG) {
+			if (cd->dyn != NULL &&
+			    dyn_flags_marked(size_post.flags)) {
+				(void)dyn_stripe_truncate(cd->dyn, &size_post,
+							  size_post.size);
+			} else if (cd->olen != NULL &&
+				   object_length_applies(cd->olen,
+							 &size_post)) {
+				(void)object_length_set(cd->olen, &size_post,
+							size_post.size);
+			}
 		}
 	}
 	/*
@@ -1692,7 +1754,7 @@ static void enqueue_gc_for_final_unlink(struct compound_data *cd,
 {
 	struct mds_ds_map_entry *entries = entries_prefetch;
 	uint32_t stripe_count = stripe_count_prefetch;
-	uint32_t stripe_unit = 0;
+	uint64_t stripe_unit = 0;
 	uint32_t mirror_count = mirror_count_prefetch;
 	enum mds_status st;
 	bool entries_owned = false;
@@ -1839,7 +1901,7 @@ struct op_remove_state {
 	uint64_t fileid;           /* child fileid, 0 when unresolved */
 	struct mds_ds_map_entry *sm_entries; /* stripe snapshot (owned) */
 	uint32_t sm_sc;
-	uint32_t sm_su;
+	uint64_t sm_su;
 	uint32_t sm_mc;
 	bool gc_folded;
 	/* Dynamic striping: the grown regions' objects, snapshotted

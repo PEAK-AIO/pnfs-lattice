@@ -321,12 +321,97 @@ static void test_default_form_is_legacy(void)
     nfs4_res_layoutget_destroy(&res.res.layoutget);
 }
 
+/* -------------------------------------------------------------------
+ * Test 4: ffl_stripe_unit is a 64-bit field (RFC 8435 S5.1).  A 64 GiB
+ * unit goes on the wire exactly, in both forms.
+ * ------------------------------------------------------------------- */
+static void test_wide_stripe_unit_on_wire(void)
+{
+    static const enum nfs4_ff_xdr_form forms[] = {
+        NFS4_FF_XDR_FORM_LEGACY, NFS4_FF_XDR_FORM_STRIPED,
+    };
+    const uint64_t wide_unit = 64ULL << 30;
+
+    for (size_t fi = 0; fi < sizeof(forms) / sizeof(forms[0]); fi++) {
+        struct nfs4_result res;
+        uint8_t buf[8192];
+        XDR enc, dec;
+        struct decoded_envelope env;
+        struct decoded_body body;
+        uint32_t total_len;
+
+        build_4x1_layout(&res, forms[fi]);
+        res.res.layoutget.stripe_unit = wide_unit;
+
+        xdrmem_ncreate(&enc, (char *)buf, sizeof(buf), XDR_ENCODE);
+        VERIFY(encode_res_layoutget(&enc, &res));
+        total_len = xdr_getpos(&enc);
+        VERIFY(total_len > 0);
+
+        xdrmem_ncreate(&dec, (char *)buf, total_len, XDR_DECODE);
+        VERIFY(decode_envelope(&dec, (const char *)buf, &env));
+        VERIFY(env.layout_type == LAYOUT4_FLEX_FILES);
+        VERIFY(decode_body(env.body, env.body_len, &body));
+        VERIFY(body.stripe_unit == 68719476736ULL);
+
+        nfs4_res_layoutget_destroy(&res.res.layoutget);
+    }
+}
+
+/* -------------------------------------------------------------------
+ * Test 5: the files layout carries the unit in the 31 low bits of
+ * nfl_util.  The encoder refuses a unit that does not fit instead of
+ * masking it (LAYOUTGET has refused such a layout already; this is the
+ * second line), and still encodes the largest one that does.
+ * ------------------------------------------------------------------- */
+static void test_files_layout_refuses_wide_unit(void)
+{
+    struct nfs4_result res;
+    struct nfs4_res_layoutget *lg = &res.res.layoutget;
+    uint8_t buf[8192];
+    XDR enc;
+
+    memset(&res, 0, sizeof(res));
+    res.opnum = OP_LAYOUTGET;
+    res.status = NFS4_OK;
+    lg->layout_type = LAYOUT4_NFSV4_1_FILES;
+    lg->iomode = LAYOUTIOMODE4_RW;
+    lg->offset = 0;
+    lg->length = UINT64_MAX;
+    lg->stateid.seqid = 1;
+    VERIFY(nfs4_res_layoutget_alloc(lg, 1, 0) == 0);
+    lg->ds[0].ds_id = 10;
+    lg->ds[0].nfs_fh_len = 4;
+    memcpy(lg->ds[0].nfs_fh, "FHff", 4);
+
+    /* Largest unit nfl_util can carry. */
+    lg->stripe_unit = NFS4_FILES_LAYOUT_STRIPE_UNIT_MAX;
+    xdrmem_ncreate(&enc, (char *)buf, sizeof(buf), XDR_ENCODE);
+    VERIFY(encode_res_layoutget(&enc, &res));
+    VERIFY(xdr_getpos(&enc) > 0);
+
+    /* One above, 2 GiB, and 64 GiB: refused, nothing masked. */
+    lg->stripe_unit = NFS4_FILES_LAYOUT_STRIPE_UNIT_MAX + 1ULL;
+    xdrmem_ncreate(&enc, (char *)buf, sizeof(buf), XDR_ENCODE);
+    VERIFY(!encode_res_layoutget(&enc, &res));
+    lg->stripe_unit = 1ULL << 31;
+    xdrmem_ncreate(&enc, (char *)buf, sizeof(buf), XDR_ENCODE);
+    VERIFY(!encode_res_layoutget(&enc, &res));
+    lg->stripe_unit = 64ULL << 30;
+    xdrmem_ncreate(&enc, (char *)buf, sizeof(buf), XDR_ENCODE);
+    VERIFY(!encode_res_layoutget(&enc, &res));
+
+    nfs4_res_layoutget_destroy(lg);
+}
+
 int main(void)
 {
     fprintf(stdout, "Running test_xdr_layout_form:\n");
     RUN_TEST(test_legacy_round_trip);
     RUN_TEST(test_striped_round_trip);
     RUN_TEST(test_default_form_is_legacy);
+    RUN_TEST(test_wide_stripe_unit_on_wire);
+    RUN_TEST(test_files_layout_refuses_wide_unit);
     fprintf(stdout, "\n%d/%d xdr-layout-form tests passed.\n",
             tests_passed, tests_run);
     return (tests_passed == tests_run) ? 0 : 1;

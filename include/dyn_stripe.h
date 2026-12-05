@@ -220,11 +220,17 @@ void dyn_stripe_unlinked(struct dyn_stripe_ctx *ctx,
 void dyn_stripe_forget(struct dyn_stripe_ctx *ctx, uint64_t fileid);
 
 /**
- * SETATTR(size) on a marked inode, after the catalogue size changed:
- * set every object of the file (region-0 object included) to the
- * sparse length @p new_size needs, so bytes past the new end are
- * discarded and a later extension reads zeros, not stale data.  Best
- * effort per object; returns the first error after trying every one.
+ * SETATTR(size) on a marked inode: set every object of the file
+ * (region-0 object included) to the sparse length @p new_size needs,
+ * so bytes past the new end are discarded and a later extension reads
+ * zeros, not stale data.  op_setattr calls it BEFORE the catalogue
+ * write for a shrink (a failure then fails the SETATTR with
+ * NFS4ERR_DELAY and leaves the size unchanged) and after it for a grow
+ * (best effort).  @p inode is the inode as read before the SETATTR;
+ * its size is not used.  Every object is tried; the first error is
+ * returned: MDS_ERR_NOTFOUND when an object's DS is not mounted on
+ * this head, MDS_ERR_IO when a truncate failed.  An object that is not
+ * there holds nothing and is skipped.
  */
 enum mds_status dyn_stripe_truncate(struct dyn_stripe_ctx *ctx,
                                     const struct mds_inode *inode,

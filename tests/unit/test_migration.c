@@ -8,6 +8,7 @@
  * and migration state enum values.
  */
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -74,6 +75,67 @@ static void test_chunk_serialize_roundtrip(void)
     free(buf);
 }
 
+/**
+ * The chunk's stripe unit is 64-bit in memory but 4 bytes on the wire:
+ * the largest value that fits round-trips exactly, the first value that
+ * does not is refused with -ERANGE (nothing allocated, nothing written).
+ */
+static void test_chunk_stripe_unit_wire_limit(void)
+{
+    struct mig_inode_chunk chunk;
+    struct mig_inode_chunk got;
+    struct mds_ds_map_entry entry;
+    void *buf = NULL;
+    size_t len = 0;
+
+    memset(&entry, 0, sizeof(entry));
+    entry.ds_id = 3;
+    entry.nfs_fh_len = 4;
+    memcpy(entry.nfs_fh, "\xDE\xAD\xBE\xEF", 4);
+
+    memset(&chunk, 0, sizeof(chunk));
+    chunk.fileid = 43;
+    chunk.inode.fileid = 43;
+    chunk.inode.type = MDS_FTYPE_REG;
+    chunk.inode.nlink = 1;
+    chunk.has_stripe_map = 1;
+    chunk.stripe_map.stripe_count = 1;
+    chunk.stripe_map.mirror_count = 1;
+    chunk.stripe_map.entries = &entry;
+
+    /* Largest unit the 4-byte field can carry. */
+    chunk.stripe_map.stripe_unit = (uint64_t)UINT32_MAX;
+    ASSERT_EQ(mig_chunk_serialise(&chunk, &buf, &len), 0);
+    ASSERT_TRUE(buf != NULL);
+    memset(&got, 0, sizeof(got));
+    ASSERT_EQ(mig_chunk_deserialise(buf, len, &got), 0);
+    ASSERT_TRUE(got.has_stripe_map);
+    ASSERT_TRUE(got.stripe_map.stripe_unit == (uint64_t)UINT32_MAX);
+    ASSERT_EQ(got.stripe_map.stripe_count, 1);
+    ASSERT_TRUE(got.stripe_map.entries != NULL);
+    ASSERT_EQ(got.stripe_map.entries[0].ds_id, 3);
+    mig_chunk_free(&got);
+    free(buf);
+    buf = NULL;
+    len = 0;
+
+    /* One above: refused, the output stays untouched. */
+    chunk.stripe_map.stripe_unit = (uint64_t)UINT32_MAX + 1U;
+    ASSERT_EQ(mig_chunk_serialise(&chunk, &buf, &len), -ERANGE);
+    ASSERT_TRUE(buf == NULL);
+    ASSERT_EQ(len, 0);
+
+    /* A 64 GiB unit (the lab's wide geometry) is refused the same way. */
+    chunk.stripe_map.stripe_unit = 64ULL << 30;
+    ASSERT_EQ(mig_chunk_serialise(&chunk, &buf, &len), -ERANGE);
+    ASSERT_TRUE(buf == NULL);
+
+    /* Without a stripe map the unit field is not on the wire at all. */
+    chunk.has_stripe_map = 0;
+    ASSERT_EQ(mig_chunk_serialise(&chunk, &buf, &len), 0);
+    free(buf);
+}
+
 /** Test migration state enum values are distinct. */
 static void test_migration_states(void)
 {
@@ -88,6 +150,7 @@ int main(void)
     fprintf(stdout, "test_migration (RonDB-native)\n");
 
     RUN_TEST(test_chunk_serialize_roundtrip);
+    RUN_TEST(test_chunk_stripe_unit_wire_limit);
     RUN_TEST(test_migration_states);
 
     fprintf(stdout, "\n  %d/%d tests passed\n", tests_passed, tests_run);

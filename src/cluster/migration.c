@@ -145,6 +145,8 @@ static void mig_inode_de(const uint8_t *buf, struct mds_inode *inode)
  *   For each dirent: [child_fileid 8][type 1][name_len 2][name ...]
  *   [has_stripe_map 1]
  *   If has_stripe_map: [stripe_count 4][stripe_unit 4][mirror_count 4]
+ *     (stripe_unit is a 4-byte field: a unit above UINT32_MAX cannot be
+ *     streamed and the serialiser refuses it with -ERANGE)
  *     For each entry: [ds_id 4][fh_len 4][fh ...]
  *   [xattr_count 4]
  *   For each xattr: [name_len 2][name ...][val_len 4][val ...]
@@ -156,6 +158,12 @@ int mig_chunk_serialise(const struct mig_inode_chunk *chunk,
     if (chunk == NULL || out == NULL || out_len == NULL) {
         return -EINVAL;
 }
+    /* The wire field for the stripe unit is 4 bytes: refuse rather
+     * than stream a truncated geometry to the destination MDS. */
+    if (chunk->has_stripe_map &&
+        chunk->stripe_map.stripe_unit > (uint64_t)UINT32_MAX) {
+        return -ERANGE;
+    }
 
     /* Pass 1: compute total size. */
     size_t total = 8 + MIG_INODE_SERIAL_SIZE + 4;
@@ -203,7 +211,8 @@ int mig_chunk_serialise(const struct mig_inode_chunk *chunk,
     if (chunk->has_stripe_map) {
         const struct mig_stripe_map *sm = &chunk->stripe_map;
         mig_ser_u32(buf, off, sm->stripe_count);   off += 4;
-        mig_ser_u32(buf, off, sm->stripe_unit);     off += 4;
+        /* Range-checked above: the unit fits the 4-byte field. */
+        mig_ser_u32(buf, off, (uint32_t)sm->stripe_unit); off += 4;
         mig_ser_u32(buf, off, sm->mirror_count);    off += 4;
         uint32_t n = sm->stripe_count * sm->mirror_count;
         for (uint32_t i = 0; i < n; i++) {

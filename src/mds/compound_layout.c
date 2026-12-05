@@ -38,6 +38,7 @@
 #include "synth_uid.h"           /* RFC 8435 §2.2.1 synthetic UID derivation */
 #include "mds_op_metrics.h" /* MDS_TIME_CAT_OP probes on the LAYOUTGET path */
 #include "dyn_stripe.h"     /* dynamic striping: region grants */
+#include "object_length.h"  /* HPC-Shared object lengths on size growth */
 
 
 /* -----------------------------------------------------------------------
@@ -597,6 +598,99 @@ void compound_layout_set_grant_max_length(uint64_t bytes)
 	atomic_store(&mds_layout_grant_max_length, cap);
 }
 
+/*
+ * Stripe-unit ceiling (stripe_unit_max_bytes, default 2 GiB).
+ *
+ * A flex-files client finds the stripe of a byte as offset divided by
+ * ffl_stripe_unit.  A client without the 64-bit stripe-unit fix divides
+ * by the low 32 bits of the unit: it addresses the wrong stripe for a
+ * unit of 4 GiB or more and divides by zero at an exact multiple of
+ * 4 GiB.  The server cannot tell a fixed client from an unfixed one, so
+ * a layout of more than one stripe is only handed out when its unit is
+ * at or below the ceiling; otherwise the client is answered
+ * NFS4ERR_LAYOUTUNAVAILABLE and uses MDS I/O, which addresses the
+ * stripes server-side.  The ceiling is raised only where every client
+ * that can mount carries the fix.  A single-stripe layout has no
+ * divisor on the client and is never refused for its unit; the files
+ * layout carries the unit in the 31 low bits of nfl_util and is refused
+ * above that whatever the ceiling.
+ */
+static _Atomic(uint64_t) mds_layout_stripe_unit_max =
+	MDS_STRIPE_UNIT_MAX_DEFAULT;
+
+void compound_layout_set_stripe_unit_max(uint64_t bytes)
+{
+	if (bytes < MDS_STRIPE_UNIT_MAX_DEFAULT ||
+	    bytes > MDS_STRIPE_UNIT_MAX_LIMIT ||
+	    (bytes & (bytes - 1U)) != 0U) {
+		/* Out of range: the value in force stays, so the ceiling
+		 * can never widen by accident. */
+		return;
+	}
+	atomic_store(&mds_layout_stripe_unit_max, bytes);
+}
+
+uint64_t compound_layout_stripe_unit_max(void)
+{
+	return atomic_load(&mds_layout_stripe_unit_max);
+}
+
+/* A refusal is logged at most once per second: a client that keeps
+ * retrying must not flood the log, and the operator still sees why
+ * pNFS is not in use. */
+static bool layout_unit_refusal_log_due(void)
+{
+	static _Atomic(int64_t) last_logged_sec = 0;
+	struct timespec ts;
+	int64_t now_sec;
+	int64_t seen_sec;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+		return false;
+	}
+	now_sec = (int64_t)ts.tv_sec;
+	seen_sec = atomic_load(&last_logged_sec);
+	if (seen_sec == now_sec) {
+		return false;
+	}
+	return atomic_compare_exchange_strong(&last_logged_sec, &seen_sec,
+					      now_sec);
+}
+
+enum nfs4_status layout_stripe_unit_status(uint64_t fileid,
+					   uint32_t layout_type,
+					   uint32_t stripe_count,
+					   uint64_t stripe_unit,
+					   bool dyn_file)
+{
+	const char *limit_name = NULL;
+	uint64_t limit = 0;
+
+	if (layout_type == LAYOUT4_NFSV4_1_FILES &&
+	    stripe_unit > NFS4_FILES_LAYOUT_STRIPE_UNIT_MAX) {
+		limit_name = "the files layout nfl_util field";
+		limit = NFS4_FILES_LAYOUT_STRIPE_UNIT_MAX;
+	} else if (dyn_file || stripe_count > 1U) {
+		limit = atomic_load(&mds_layout_stripe_unit_max);
+		if (stripe_unit > limit) {
+			limit_name = "stripe_unit_max_bytes";
+		}
+	}
+	if (limit_name == NULL) {
+		return NFS4_OK;
+	}
+	if (layout_unit_refusal_log_due()) {
+		MDS_LOG_WARN(LOG_COMP_NFS,
+			     "layoutget: fid=%llu stripes=%u%s unit=%llu is above "
+			     "%s (%llu): LAYOUTUNAVAILABLE, the client uses MDS I/O",
+			     (unsigned long long)fileid, (unsigned)stripe_count,
+			     dyn_file ? " (dynamic)" : "",
+			     (unsigned long long)stripe_unit, limit_name,
+			     (unsigned long long)limit);
+	}
+	return NFS4ERR_LAYOUTUNAVAILABLE;
+}
+
 static uint64_t layout_clamp_grant_length(uint64_t offset, uint64_t length)
 {
 	uint64_t cap = atomic_load(&mds_layout_grant_max_length);
@@ -622,7 +716,7 @@ static uint64_t layout_clamp_grant_length(uint64_t offset, uint64_t length)
 enum nfs4_status layout_select_grant_range(
 	const struct nfs4_arg_layoutget *a,
 	const struct mds_inode *inode,
-	uint32_t configured_stripe_unit,
+	uint64_t configured_stripe_unit,
 	uint64_t *grant_offset,
 	uint64_t *grant_length)
 {
@@ -1067,7 +1161,7 @@ static enum nfs4_status layout_revoke_unready_grant(
  */
 static bool layout_synth_inline_stripe(const struct mds_inode *inode,
 				       uint32_t *stripe_count,
-				       uint32_t *stripe_unit,
+				       uint64_t *stripe_unit,
 				       uint32_t *mirror_count,
 				       struct mds_ds_map_entry **entries)
 {
@@ -1124,7 +1218,7 @@ static enum nfs4_status layoutget_dyn_region(
 	uint32_t region, const struct nfs4_stateid *client_sid,
 	bool is_renewal, uint64_t grant_offset, uint64_t grant_length,
 	struct mds_ds_map_entry **entries_out, uint32_t *stripe_count,
-	uint32_t *stripe_unit, uint32_t *mirror_count,
+	uint64_t *stripe_unit, uint32_t *mirror_count,
 	struct nfs4_stateid *stateid_out)
 {
 	struct dyn_region_record *rec = NULL;
@@ -1205,7 +1299,8 @@ enum nfs4_status op_layoutget(struct compound_data *cd,
 	struct mds_ds_info *ds_list = NULL;
 	uint32_t ds_count = 0;
 	struct mds_ds_map_entry *entries = NULL;
-	uint32_t stripe_count, stripe_unit, mirror_count;
+	uint32_t stripe_count, mirror_count;
+	uint64_t stripe_unit;
 	enum mds_status st;
 	enum nfs4_status nst;
 	int prep_state;
@@ -1354,6 +1449,16 @@ enum nfs4_status op_layoutget(struct compound_data *cd,
 		st = dyn_stripe_geom_of(cd->dyn, &inode, &dyn_geom);
 		if (st != MDS_OK) {
 			return mds_status_to_nfs4(st);
+		}
+		/* Whole-file ceiling check (layout_stripe_unit_status): the
+		 * regions past the first are multi-stripe segments addressed
+		 * by this unit, and the client must use one I/O path for the
+		 * whole file, region 0 included.  Nothing has been claimed,
+		 * persisted or queued yet, so there is nothing to undo. */
+		nst = layout_stripe_unit_status(inode.fileid, a->layout_type,
+						0U, dyn_geom.unit, true);
+		if (nst != NFS4_OK) {
+			return nst;
 		}
 		drs = dyn_stripe_select_grant(cd->dyn, &dyn_geom, a->offset,
 					      a->minlength, grant_length,
@@ -1576,7 +1681,7 @@ enum nfs4_status op_layoutget(struct compound_data *cd,
 		 * check each one against the lease table.  Slicing fails
 		 * closed -- on error we return TRYLATER. */
 		struct stripe_slice slt_slices[MDS_MAX_STRIPES];
-		uint32_t slt_unit = cd->cfg_stripe_unit ? cd->cfg_stripe_unit : 65536U;
+		uint64_t slt_unit = cd->cfg_stripe_unit ? cd->cfg_stripe_unit : 65536U;
 		int slt_n = lease_range_to_stripe_slices(
 			lease_offset, lease_length, slt_unit,
 			slt_slices, MDS_MAX_STRIPES);
@@ -1704,7 +1809,7 @@ enum nfs4_status op_layoutget(struct compound_data *cd,
 	    !(inode.flags & MDS_IFLAG_DS_PENDING)) {
 		struct mds_ds_map_entry *cached_entries = NULL;
 		uint32_t c_sc = 0;
-		uint32_t c_su = 0;
+		uint64_t c_su = 0;
 		uint32_t c_mc = 0;
 
 		if (layout_cache_get(cd->lcache,
@@ -2437,6 +2542,25 @@ fill_layoutget_result:
 	 * (comments are not statements).  GCC 15 rejects the bare
 	 * label with -Werror=free-labels. */
 	;
+	/* Stripe-unit ceiling: refused before anything is cached or
+	 * queued for this grant.  The grant row persisted by the branch
+	 * that got us here is revoked, exactly as for NFS4ERR_TOOSMALL
+	 * below.  A dynamic file above the ceiling was refused whole-file
+	 * before any grant and never reaches this point. */
+	nst = layout_stripe_unit_status(inode.fileid, a->layout_type,
+					stripe_count, stripe_unit, false);
+	if (nst != NFS4_OK) {
+		enum nfs4_status revoke_nst;
+
+		revoke_nst = layout_revoke_grant_entries(
+			cd, &r->stateid, entries,
+			stripe_count * mirror_count);
+		free(entries);
+		if (revoke_nst != NFS4_OK) {
+			return revoke_nst;
+		}
+		return nst;
+	}
 	/* Phase D of docs/hpc-nto1-plan.md -- populate the HPC layout
 	 * cache once per LAYOUTGET that produced a fresh stripe map.
 	 * Skipped when the path was a cache hit (the entry is already
@@ -2814,7 +2938,7 @@ fill_layoutget_result:
 			 * conflict check at LAYOUTGET entry already ruled out
 			 * cross-client collisions. */
 			struct stripe_slice slt_slices[MDS_MAX_STRIPES];
-			uint32_t slt_unit = cd->cfg_stripe_unit
+			uint64_t slt_unit = cd->cfg_stripe_unit
 				? cd->cfg_stripe_unit : 65536U;
 			int slt_n = lease_range_to_stripe_slices(
 				lease_offset, lease_length, slt_unit,
@@ -3502,6 +3626,12 @@ enum nfs4_status op_layoutcommit(struct compound_data *cd,
 			    dyn_flags_marked(lc_inode.flags)) {
 				(void)dyn_stripe_size_grew(cd->dyn, &lc_inode,
 							   old_size, new_size);
+			} else if (size_grew && cd->olen != NULL &&
+				   object_length_applies(cd->olen, &lc_inode)) {
+				/* Same for the stripe objects of an HPC-Shared
+				 * file (object_length.h), when configured. */
+				(void)object_length_size_grew(cd->olen, &lc_inode,
+							      old_size, new_size);
 			}
 
 			if (merged_mask != 0) {

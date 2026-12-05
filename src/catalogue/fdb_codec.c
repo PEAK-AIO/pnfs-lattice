@@ -236,8 +236,12 @@ bool fdb_inode_encode(const struct mds_inode *ino, uint8_t *buf, size_t cap, siz
 {
     struct wcur w = { buf, cap, 0, false };
 
+    /* The inode value keeps a 4-byte stripe unit: a wider unit is
+     * refused here, never stored truncated (the FoundationDB backend
+     * does not support 64-bit stripe units). */
     if (ino == NULL || buf == NULL || len == NULL ||
         ino->inline_fh_len > MDS_NFS_FH_MAX || !type_ok((uint32_t)ino->type) ||
+        ino->stripe_unit > (uint64_t)UINT32_MAX ||
         (uint64_t)ino->atime.tv_nsec >= (uint64_t)NS_PER_SEC ||
         (uint64_t)ino->mtime.tv_nsec >= (uint64_t)NS_PER_SEC ||
         (uint64_t)ino->ctime.tv_nsec >= (uint64_t)NS_PER_SEC) {
@@ -264,7 +268,7 @@ bool fdb_inode_encode(const struct mds_inode *ino, uint8_t *buf, size_t cap, siz
     w_u32(&w, ino->synth_suid);
     w_u32(&w, ino->synth_sgid);
     w_u32(&w, ino->stripe_count);
-    w_u32(&w, ino->stripe_unit);
+    w_u32(&w, (uint32_t)ino->stripe_unit);  /* range-checked above */
     w_u32(&w, ino->mirror_count);
     w_u32(&w, ino->inline_ds_id);
     w_u32(&w, ino->inline_fh_len);

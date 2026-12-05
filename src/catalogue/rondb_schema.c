@@ -24,9 +24,23 @@ int rondb_inode_serialize(const struct mds_inode *inode,
                           uint8_t *buf, size_t cap)
 {
     uint8_t *p;
+    uint32_t inline_unit = 0;
 
     if (inode == NULL || buf == NULL ||
         cap < RONDB_INODE_FIXED_SIZE) {
+        return -1;
+    }
+    /*
+     * The v9 trailer's unit field is 4 bytes and is only persisted for
+     * an inline single-stripe entry (MDS_IFLAG_INLINE_STRIPE); a wider
+     * inline unit is refused rather than stored truncated.  Any other
+     * file keeps its unit in the stripe-map header (64-bit on RonDB),
+     * so a non-fitting value there is not representable here and the
+     * field is written as 0, exactly as the shim reads it back.
+     */
+    if (inode->stripe_unit <= (uint64_t)UINT32_MAX) {
+        inline_unit = (uint32_t)inode->stripe_unit;
+    } else if ((inode->flags & MDS_IFLAG_INLINE_STRIPE) != 0) {
         return -1;
     }
 
@@ -59,7 +73,7 @@ int rondb_inode_serialize(const struct mds_inode *inode,
      * FH is fixed-padded to MDS_NFS_FH_MAX so the image stays fixed-size;
      * inline_nfs_fh_len records the real length. */
     fdb_put_u32(p, inode->inline_ds_id);      p += 4;
-    fdb_put_u32(p, inode->stripe_unit);       p += 4;
+    fdb_put_u32(p, inline_unit);              p += 4;
     {
         uint32_t fhl = inode->inline_fh_len;
         if (fhl > MDS_NFS_FH_MAX) { fhl = MDS_NFS_FH_MAX; }

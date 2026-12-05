@@ -35,7 +35,9 @@
  *
  *   bit 13       MDS_IFLAG_DYN_STRIPE marker
  *   bits 14..18  log2(T) - 16        (T = 64 KiB .. 2^47)
- *   bits 19..23  log2(U) - 12        (U = 4 KiB .. 2^43)
+ *   bits 19..23  log2(U) - 12        (U = 4 KiB .. 2^40, the build limit
+ *                                     MDS_STRIPE_UNIT_MAX_LIMIT; the field
+ *                                     could express 2^43)
  *   bits 24..28  schedule code 1..31
  *
  * The schedule behind a code is a cluster-wide, immutable definition
@@ -66,6 +68,14 @@
 #define DYN_WORD_FIELD_MASK         0x1FU
 #define DYN_LOG2T_BASE              16U           /* T >= 64 KiB */
 #define DYN_LOG2U_BASE              12U           /* U >= 4 KiB */
+/* Largest log2(U) the word may carry: the build limit of the stripe
+ * unit (pnfs_mds.h).  A binary with a lower limit refuses a word above
+ * its own and fails closed on the file (dyn_stripe_geom_of). */
+#define DYN_LOG2U_MAX               40U
+_Static_assert((1ULL << DYN_LOG2U_MAX) == MDS_STRIPE_UNIT_MAX_LIMIT,
+               "the geometry word's unit limit is the build limit");
+_Static_assert(DYN_LOG2U_MAX - DYN_LOG2U_BASE <= 0x1FU,
+               "the unit code must fit the 5-bit field");
 
 /* Limits. */
 #define DYN_SCHED_CODE_MIN          1U
@@ -114,7 +124,7 @@ struct dyn_schedule {
 /** Decoded geometry of one file. */
 struct dyn_geom {
     uint64_t threshold;     /**< T: length of region 0 */
-    uint32_t unit;          /**< U: stripe unit */
+    uint64_t unit;          /**< U: stripe unit, 4 KiB .. 2^DYN_LOG2U_MAX */
     uint32_t sched_code;    /**< 1..31 */
     uint32_t word;          /**< the flag bits 13..28 (marker included) */
     struct dyn_schedule sched;
@@ -148,14 +158,16 @@ static inline bool dyn_flags_marked(uint32_t flags)
  * within range with U <= T, code 1..31.  @p word_out receives only bits
  * 13..28 (marker set); OR it into the inode flags.
  */
-bool dyn_word_encode(uint64_t threshold, uint32_t unit, uint32_t code,
+bool dyn_word_encode(uint64_t threshold, uint64_t unit, uint32_t code,
                      uint32_t *word_out);
 
 /**
  * Read (T, U, code) back from inode flags.  False when the marker is
- * absent or the fields are out of range (the caller fails closed).
+ * absent or the fields are out of range -- a unit code above
+ * DYN_LOG2U_MAX included, so a binary built with a lower limit refuses
+ * a wider file (the caller fails closed).
  */
-bool dyn_word_decode(uint32_t flags, uint64_t *threshold, uint32_t *unit,
+bool dyn_word_decode(uint32_t flags, uint64_t *threshold, uint64_t *unit,
                      uint32_t *code);
 
 /**
@@ -194,6 +206,32 @@ uint32_t dyn_slot_of(const struct dyn_geom *geom, uint32_t region,
  */
 uint64_t dyn_slot_local_len(const struct dyn_geom *geom, uint32_t region,
                             uint32_t slot, uint64_t size);
+
+/**
+ * The (region, slot) owning the stripe unit that holds @p offset:
+ * dyn_region_of() and dyn_slot_of() in one.
+ */
+void dyn_unit_owner(const struct dyn_geom *geom, uint64_t offset,
+                    uint32_t *owner_region, uint32_t *owner_slot);
+
+/**
+ * Sentinel collision test.  The engine keeps the object of (@p region,
+ * @p slot) at its sparse length by writing one zero byte at @p need =
+ * dyn_slot_local_len(), the first byte of the stripe unit after the
+ * object's last unit in the region.  Inside the region that unit is
+ * another slot's, and the slots of one region are distinct objects.
+ * Past the region's end it is the first unit of a later region, where
+ * the same slot index means the same object (slot 0 is the region-0
+ * object everywhere; a claim reuses slot s of a published region as its
+ * own slot s), so the byte could land on data the client already wrote.
+ * True when the unit at @p need is owned by the same slot index, in this
+ * region (width 1) or a later one; the engine then decides from the
+ * later region's record and writes nothing when it cannot prove the
+ * objects differ.  False when the unit belongs to another slot index,
+ * which is always another object.
+ */
+bool dyn_sentinel_collides(const struct dyn_geom *geom, uint32_t region,
+                           uint32_t slot, uint64_t need);
 
 /* ---- grants ---------------------------------------------------------- */
 
@@ -236,6 +274,15 @@ bool dyn_grant_is_tail(const struct dyn_geom *geom, uint32_t region,
 
 /* ---- region record (DSR1) -------------------------------------------- */
 
+/*
+ * Header, little-endian: 0 magic "DSR1", 4 version, 8 geometry word,
+ * 12 region, 16 width, 20 stripe unit (low 32 bits), 24 start, 32 end,
+ * 40 claim MDS id, 44 stripe unit (high 32 bits; 0 for a unit below
+ * 4 GiB, which keeps such records byte-identical to the ones written
+ * before the unit was widened, and makes a binary that knows only the
+ * low word refuse a wider one), 48 boot epoch, 56 sequence; slots from
+ * 64.
+ */
 struct dyn_claim_id {
     uint32_t mds_id;
     uint64_t boot_epoch;

@@ -195,6 +195,67 @@ static void test_inode_inline_stripe_round_trip(void)
 }
 
 /* -----------------------------------------------------------------------
+ * 2b'. The v9 trailer's unit field is 4 bytes.
+ *
+ * An inline single-stripe entry is the only place the inode image
+ * persists a stripe unit, so a wider inline unit must be refused
+ * (never truncated).  Every other file keeps its unit in the
+ * stripe-map header; its image carries 0 in the trailer when the value
+ * does not fit, which is exactly what the shim reads back for such a
+ * file (the column is NULL), and the largest fitting value still
+ * round-trips bit for bit.
+ * ----------------------------------------------------------------------- */
+
+static void test_inode_stripe_unit_trailer_limit(void)
+{
+	struct mds_inode orig, got;
+	uint8_t buf[RONDB_INODE_MAX_SIZE];
+	int n;
+
+	/* Inline entry with the largest unit the field can hold. */
+	memset(&orig, 0, sizeof(orig));
+	orig.fileid = 777;
+	orig.type = MDS_FTYPE_REG;
+	orig.flags = MDS_IFLAG_INLINE_STRIPE;
+	orig.inline_ds_id = 5;
+	orig.stripe_unit = (uint64_t)UINT32_MAX;
+	orig.inline_fh_len = 4;
+	memcpy(orig.inline_fh, "\x01\x02\x03\x04", 4);
+	n = rondb_inode_serialize(&orig, 0, buf, sizeof(buf));
+	ASSERT_EQ(n, RONDB_INODE_FIXED_SIZE);
+	ASSERT_EQ(rondb_inode_deserialize(buf, (size_t)n, &got, NULL), 0);
+	ASSERT_EQ_U64(got.stripe_unit, (uint64_t)UINT32_MAX);
+
+	/* Inline entry one above the field: refused. */
+	orig.stripe_unit = (uint64_t)UINT32_MAX + 1U;
+	ASSERT_EQ(rondb_inode_serialize(&orig, 0, buf, sizeof(buf)), -1);
+	orig.stripe_unit = 64ULL << 30;
+	ASSERT_EQ(rondb_inode_serialize(&orig, 0, buf, sizeof(buf)), -1);
+
+	/* A non-inline file (unit lives in the stripe-map header) with a
+	 * 64 GiB unit still serialises; the trailer carries 0. */
+	memset(&orig, 0, sizeof(orig));
+	orig.fileid = 778;
+	orig.type = MDS_FTYPE_REG;
+	orig.flags = MDS_IFLAG_HPC_SHARED;
+	orig.stripe_count = 4;
+	orig.mirror_count = 1;
+	orig.stripe_unit = 64ULL << 30;
+	n = rondb_inode_serialize(&orig, 0, buf, sizeof(buf));
+	ASSERT_EQ(n, RONDB_INODE_FIXED_SIZE);
+	ASSERT_EQ(rondb_inode_deserialize(buf, (size_t)n, &got, NULL), 0);
+	ASSERT_EQ(got.flags, (uint32_t)MDS_IFLAG_HPC_SHARED);
+	ASSERT_EQ_U64(got.stripe_unit, (uint64_t)0);
+
+	/* ... and a fitting non-inline unit is carried unchanged. */
+	orig.stripe_unit = 1048576;
+	n = rondb_inode_serialize(&orig, 0, buf, sizeof(buf));
+	ASSERT_EQ(n, RONDB_INODE_FIXED_SIZE);
+	ASSERT_EQ(rondb_inode_deserialize(buf, (size_t)n, &got, NULL), 0);
+	ASSERT_EQ_U64(got.stripe_unit, (uint64_t)1048576);
+}
+
+/* -----------------------------------------------------------------------
  * 2c. Trailers are gated on buffer length.
  *
  * This is the upgrade-compatibility contract for a PERSISTED image --
@@ -573,6 +634,7 @@ int main(void)
 	RUN_TEST(test_inode_round_trip);
 	RUN_TEST(test_inode_size);
 	RUN_TEST(test_inode_inline_stripe_round_trip);
+	RUN_TEST(test_inode_stripe_unit_trailer_limit);
 	RUN_TEST(test_inode_trailers_gated_by_length);
 	RUN_TEST(test_inode_serializer_covers_all_decoded_bytes);
 	RUN_TEST(test_stripe_entry_round_trip);

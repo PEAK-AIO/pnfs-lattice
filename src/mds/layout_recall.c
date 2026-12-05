@@ -498,7 +498,8 @@ static void fence_ds_file_for_fileid(
     uint64_t fileid)
 {
     struct mds_ds_map_entry *entries = NULL;
-    uint32_t sc = 0, su = 0, mc = 0;
+    uint32_t sc = 0, mc = 0;
+    uint64_t su = 0;
     enum mds_status st;
 
     if (proxy == NULL || cat == NULL) {

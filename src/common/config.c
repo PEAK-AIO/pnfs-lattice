@@ -44,6 +44,8 @@ struct mds_tuning_profile {
     uint32_t   commit_flush_ms;
     uint32_t   commit_batch_max_bytes;
     uint32_t   commit_queue_depth;
+    /* Profile constants stay far below 4 GiB; the config field this is
+     * copied into (struct mds_config.stripe_unit_bytes) is 64-bit. */
     uint32_t   stripe_unit_bytes;
     uint32_t   inline_max_size;
     uint32_t   ds_prepare_queue_depth;
@@ -268,8 +270,6 @@ struct dyn_cfg_u32 {
 };
 
 static const struct dyn_cfg_u32 dyn_cfg_u32s[] = {
-    { "unit_bytes", 4096UL, 1UL << 31,
-      offsetof(struct mds_config, dyn_stripe.unit_bytes) },
     { "schedule_code", DYN_SCHED_CODE_MIN, DYN_SCHED_CODE_MAX,
       offsetof(struct mds_config, dyn_stripe.schedule_code) },
     { "ahead_wait_ms", 0, 1000,
@@ -358,6 +358,14 @@ static bool config_parse_dyn_stripe(struct mds_config *cfg, const char *sub,
     }
     if (strcmp(sub, "threshold_bytes") == 0) {
         return parse_u64_bytes(val, &cfg->dyn_stripe.threshold_bytes);
+    }
+    if (strcmp(sub, "unit_bytes") == 0) {
+        /* 4 KiB .. the build limit here; a power of two at most the
+         * threshold by dyn_word_encode(), at most stripe_unit_max_bytes
+         * by config_validate_stripe_unit(). */
+        return parse_u64_bytes(val, &cfg->dyn_stripe.unit_bytes) &&
+               cfg->dyn_stripe.unit_bytes >= 4096U &&
+               cfg->dyn_stripe.unit_bytes <= MDS_STRIPE_UNIT_MAX_LIMIT;
     }
     if (strcmp(sub, "hint_bytes") == 0) {
         return parse_u64_bytes(val, &cfg->dyn_stripe.hint_bytes);
@@ -454,6 +462,69 @@ static bool config_validate_dyn_stripe(const struct mds_config *cfg)
     return true;
 }
 
+/*
+ * The stripe unit keys against the ceiling (pnfs_mds.h,
+ * MDS_STRIPE_UNIT_MAX_*).  Called after the whole file has been read
+ * because stripe_unit_bytes and stripe_unit_max_bytes may come in
+ * either order.  Every value accepted before this change is still
+ * accepted: the fixed 1 GiB limit of stripe_unit_bytes became the
+ * ceiling, 2 GiB by default.
+ */
+static bool config_validate_stripe_unit(const struct mds_config *cfg)
+{
+    const uint64_t max = cfg->stripe_unit_max_bytes;
+    const uint64_t unit = cfg->stripe_unit_bytes;
+
+    if (max < MDS_STRIPE_UNIT_MAX_DEFAULT || max > MDS_STRIPE_UNIT_MAX_LIMIT ||
+        (max & (max - 1U)) != 0U) {
+        (void)fprintf(stderr, "ERROR: stripe_unit_max_bytes=%llu must be a "
+                      "power of two from %llu to %llu\n",
+                      (unsigned long long)max,
+                      (unsigned long long)MDS_STRIPE_UNIT_MAX_DEFAULT,
+                      (unsigned long long)MDS_STRIPE_UNIT_MAX_LIMIT);
+        return false;
+    }
+    if (unit == 0U || unit > max) {
+        (void)fprintf(stderr, "ERROR: stripe_unit_bytes=%llu out of range "
+                      "[1, %llu] (stripe_unit_max_bytes)\n",
+                      (unsigned long long)unit, (unsigned long long)max);
+        return false;
+    }
+    if (unit > MDS_STRIPE_UNIT_MAX_DEFAULT && (unit & (unit - 1U)) != 0U) {
+        (void)fprintf(stderr, "ERROR: stripe_unit_bytes=%llu above %llu must "
+                      "be a power of two\n", (unsigned long long)unit,
+                      (unsigned long long)MDS_STRIPE_UNIT_MAX_DEFAULT);
+        return false;
+    }
+    if (cfg->dyn_stripe.unit_bytes > max) {
+        (void)fprintf(stderr, "ERROR: dyn_stripe_unit_bytes=%llu exceeds "
+                      "stripe_unit_max_bytes=%llu\n",
+                      (unsigned long long)cfg->dyn_stripe.unit_bytes,
+                      (unsigned long long)max);
+        return false;
+    }
+    /* A fixed-width unit that does not fit 32 bits needs the stripe-map
+     * header of a backend that stores the high word (RonDB, memdb); the
+     * mirrored movers and the FDB / DAOS / migration / image formats
+     * carry a 32-bit unit and refuse wider values. */
+    if (unit > UINT32_MAX) {
+        if (cfg->default_mirror_count > 1U) {
+            (void)fprintf(stderr, "ERROR: stripe_unit_bytes=%llu (above 4 GiB) "
+                          "requires default_mirror_count = 1\n",
+                          (unsigned long long)unit);
+            return false;
+        }
+        if (cfg->catalogue_backend != MDS_BACKEND_RONDB &&
+            cfg->catalogue_backend != MDS_BACKEND_MEMDB) {
+            (void)fprintf(stderr, "ERROR: stripe_unit_bytes=%llu (above 4 GiB) "
+                          "requires catalogue_backend = rondb or memdb\n",
+                          (unsigned long long)unit);
+            return false;
+        }
+    }
+    return true;
+}
+
 /* NOLINTNEXTLINE(readability-function-cognitive-complexity) */
 enum mds_status mds_config_load(const char *path, struct mds_config *cfg)
 {
@@ -494,6 +565,7 @@ enum mds_status mds_config_load(const char *path, struct mds_config *cfg)
     cfg->self_failover_partner_id = 0;  /* no failover partner */
     cfg->ds_heartbeat_ms = 5000;
     cfg->stripe_unit_bytes = 65536;
+    cfg->stripe_unit_max_bytes = MDS_STRIPE_UNIT_MAX_DEFAULT;
     cfg->auto_widen_lease_on_4k = true;
     cfg->layout_grant_max_length_bytes = (1ULL << 36); /* 64 GiB */
     cfg->default_stripe_count = 1;
@@ -653,6 +725,7 @@ enum mds_status mds_config_load(const char *path, struct mds_config *cfg)
     cfg->hpc_max_stripe_count = 128;
     cfg->hpc_serve_layouts = false;
     cfg->serve_layouts = true;
+    cfg->object_length_sync = false;
 
     /* New-file LAYOUTGET fast path (Wave 3, T3.1).  Default off so a
      * fresh upgrade reproduces today's conflict-recall behaviour. */
@@ -979,18 +1052,35 @@ enum mds_status mds_config_load(const char *path, struct mds_config *cfg)
              * templates used).  Silently defaulting to 64 KiB when
              * the intended value was 1 MiB cost a full benchmark
              * run in 16x RPC overhead -- accept both spellings. */
-            unsigned long v = strtoul(val, NULL, 10);
-            /* Bound before the uint32_t truncation: without the
-             * upper check, 4294967296 silently became 0 and
-             * 4294967297 became 1.  1 GiB is far above any sane
-             * stripe unit (profiles use 64 KiB - 4 MiB). */
-            if (v > 0 && v <= 1073741824UL) {
-                cfg->stripe_unit_bytes = (uint32_t)v;
+            /* Strict: trailing text ("64k") and a number beyond 64
+             * bits are refused, not read as something else.  The
+             * range against the ceiling is checked once the whole file
+             * is read (config_validate_stripe_unit); the build limit
+             * here keeps a wrapped strtoull result out. */
+            uint64_t v = 0;
+
+            if (parse_u64_bytes(val, &v) && v > 0U &&
+                v <= MDS_STRIPE_UNIT_MAX_LIMIT) {
+                cfg->stripe_unit_bytes = v;
                 cfg->tuning_set |= MDS_CFG_SET_STRIPE_UNIT_BYTES;
-} else {
+            } else {
                 (void)fprintf(stderr,
-                    "ERROR: %s=%s out of range "
-                    "[1, 1073741824]\n", key, val);
+                    "ERROR: %s=%s invalid (1..%llu, digits only)\n",
+                    key, val, (unsigned long long)MDS_STRIPE_UNIT_MAX_LIMIT);
+                (void)fclose(fp);
+                return MDS_ERR_INVAL;
+            }
+        } else if (strcmp(key, "stripe_unit_max_bytes") == 0) {
+            uint64_t v = 0;
+
+            if (parse_u64_bytes(val, &v) && v > 0U &&
+                v <= MDS_STRIPE_UNIT_MAX_LIMIT) {
+                cfg->stripe_unit_max_bytes = v;
+            } else {
+                (void)fprintf(stderr,
+                    "ERROR: %s=%s invalid (%llu..%llu, digits only)\n",
+                    key, val, (unsigned long long)MDS_STRIPE_UNIT_MAX_DEFAULT,
+                    (unsigned long long)MDS_STRIPE_UNIT_MAX_LIMIT);
                 (void)fclose(fp);
                 return MDS_ERR_INVAL;
             }
@@ -1303,6 +1393,8 @@ enum mds_status mds_config_load(const char *path, struct mds_config *cfg)
         } else if (strcmp(key, "hpc_serve_layouts") == 0) {
             cfg->hpc_serve_layouts = (strcmp(val, "true") == 0 ||
                                       strcmp(val, "1") == 0);
+        } else if (strcmp(key, "object_length_sync") == 0) {
+            cfg->object_length_sync = parse_bool(val);
         } else if (strcmp(key, "serve_layouts") == 0) {
             cfg->serve_layouts = (strcmp(val, "true") == 0 ||
                                  strcmp(val, "1") == 0);
@@ -1904,6 +1996,21 @@ enum mds_status mds_config_load(const char *path, struct mds_config *cfg)
     /* Validate the dynamic striping block as a whole (the keys are
      * accepted one by one above; their combination is checked here). */
     if (!config_validate_dyn_stripe(cfg)) {
+        return MDS_ERR_INVAL;
+    }
+    if (!config_validate_stripe_unit(cfg)) {
+        return MDS_ERR_INVAL;
+    }
+
+    /* Object length sync writes one byte into the unit after an
+     * object's last unit, which is another stripe's object only under
+     * the striped form; a client given the legacy form treats the
+     * stripes as mirrors and keeps every byte in every object. */
+    if (cfg->object_length_sync &&
+        cfg->hpc_xdr_form == MDS_HPC_XDR_FORM_LEGACY) {
+        (void)fprintf(stderr, "ERROR: object_length_sync = true requires "
+                      "hpc_xdr_form = auto or striped (the legacy form "
+                      "makes clients treat the stripes as mirrors)\n");
         return MDS_ERR_INVAL;
     }
 

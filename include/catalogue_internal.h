@@ -155,7 +155,7 @@ struct mds_authority_ops {
     enum mds_status (*ns_create_wide)(struct mds_catalogue *cat,
         uint64_t parent, const char *name,
         const struct mds_inode *child,
-        uint32_t stripe_count, uint32_t stripe_unit,
+        uint32_t stripe_count, uint64_t stripe_unit,
         uint32_t mirror_count,
         const struct mds_ds_map_entry *entries,
         bool *safe_to_discard);
@@ -185,7 +185,7 @@ struct mds_authority_ops {
         uint32_t layout_mds_id,
         bool *layout_ok,
         struct mds_ds_map_entry *layout_entry_out,
-        uint32_t *layout_pop_stripe_unit_out);
+        uint64_t *layout_pop_stripe_unit_out);
     enum mds_status (*ns_remove)(struct mds_catalogue *cat,
         struct mds_cat_txn *txn, uint64_t parent,
         const char *name);
@@ -398,11 +398,11 @@ struct mds_authority_ops {
 
     /* Stripe maps */
     enum mds_status (*stripe_map_get)(struct mds_catalogue *cat,
-        uint64_t fileid, uint32_t *sc, uint32_t *su,
+        uint64_t fileid, uint32_t *sc, uint64_t *su,
         uint32_t *mc, struct mds_ds_map_entry **entries);
     enum mds_status (*stripe_map_put)(struct mds_catalogue *cat,
         struct mds_cat_txn *txn, uint64_t fileid,
-        uint32_t sc, uint32_t su, uint32_t mc,
+        uint32_t sc, uint64_t su, uint32_t mc,
         const struct mds_ds_map_entry *entries);
     enum mds_status (*stripe_map_del)(struct mds_catalogue *cat,
         struct mds_cat_txn *txn, uint64_t fileid);
@@ -584,7 +584,7 @@ struct mds_coordination_ops {
      */
     enum mds_status (*layoutget_fused)(struct mds_catalogue *cat,
         uint64_t fileid,
-        uint32_t *stripe_count, uint32_t *stripe_unit,
+        uint32_t *stripe_count, uint64_t *stripe_unit,
         uint32_t *mirror_count, struct mds_ds_map_entry **entries,
         const struct nfs4_stateid *stateid,
         uint64_t clientid, uint32_t iomode,

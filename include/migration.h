@@ -95,10 +95,15 @@ struct mig_xattr {
     void    *value;      /**< Points into chunk buffer (not owned). */
 };
 
-/** Stripe map data within a migration chunk. */
+/** Stripe map data within a migration chunk.
+ *
+ * stripe_unit carries the catalogue's full 64-bit unit so in-process
+ * consumers (local shard moves, recovery scans) see the real geometry.
+ * The cross-MDS wire format keeps a 4-byte field: mig_chunk_serialise()
+ * refuses a unit above UINT32_MAX with -ERANGE instead of truncating. */
 struct mig_stripe_map {
     uint32_t stripe_count;
-    uint32_t stripe_unit;
+    uint64_t stripe_unit;
     uint32_t mirror_count;
     struct mds_ds_map_entry *entries;  /**< Points into chunk buffer. */
 };
@@ -127,7 +132,8 @@ struct mig_inode_chunk {
  * @param chunk  Populated chunk to serialise.
  * @param[out] out  Receives the buffer (caller must free).
  * @param[out] out_len  Receives the buffer length.
- * @return 0 on success, -errno on failure.
+ * @return 0 on success, -errno on failure (-ERANGE when the stripe
+ *         unit does not fit the 4-byte wire field).
  */
 int mig_chunk_serialise(const struct mig_inode_chunk *chunk,
                         void **out, size_t *out_len);

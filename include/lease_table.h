@@ -153,7 +153,7 @@ uint64_t stripe_lease_prefix_conflict_free_length(
     struct stripe_lease_table *tbl,
     const struct stripe_slice *slices,
     uint32_t nslices,
-    uint32_t stripe_unit,
+    uint64_t stripe_unit,
     uint64_t lease_offset,
     uint64_t lease_length,
     uint64_t fileid,

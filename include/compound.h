@@ -47,6 +47,7 @@ struct mds_shard_map;
 struct mds_shard;
 struct dir_deleg_table;
 struct dyn_stripe_ctx;
+struct object_length_ctx;
 
 /* -----------------------------------------------------------------------
  * NFSv4.1/v4.2 status codes (RFC 8881 §15, RFC 7862, RFC 8276)
@@ -852,6 +853,11 @@ struct nfs4_arg_read {
 struct nfs4_arg_write {
 	struct nfs4_stateid stateid;
 	uint64_t            offset;
+	/* stable_how4 the client asked for (RFC 8881 S18.32.1):
+	 * UNSTABLE4, DATA_SYNC4 or FILE_SYNC4; the decoder rejects
+	 * anything else.  A proxy WRITE flushes before replying for
+	 * DATA_SYNC4 and FILE_SYNC4. */
+	uint32_t            stable;
 	uint32_t            data_len;
 	/* Borrowed payload bytes (see nfs4_arg_write_same.data). */
 	const uint8_t      *data;
@@ -1412,7 +1418,10 @@ struct nfs4_res_read {
 
 struct nfs4_res_write {
 	uint32_t count;
-	uint32_t committed;  /**< FILE_SYNC4 = 2 */
+	/** stable_how4 the server achieved: FILE_SYNC4 when the data is
+	 *  durable, UNSTABLE4 when a COMMIT is still needed (the proxy
+	 *  WRITE path replies UNSTABLE4 for an UNSTABLE4 request). */
+	uint32_t committed;
 	uint64_t write_verf; /**< Server write verifier (boot epoch). */
 };
 
@@ -1472,6 +1481,13 @@ enum nfs4_ff_xdr_form {
 	NFS4_FF_XDR_FORM_STRIPED = 1,
 };
 
+/*
+ * Largest stripe unit nfsv4_1_file_layout4 can carry: nfl_util keeps
+ * the unit in its 31 low bits (RFC 5661 S13.4.2).  LAYOUTGET refuses a
+ * files layout above this and the encoder refuses it again.
+ */
+#define NFS4_FILES_LAYOUT_STRIPE_UNIT_MAX 0x7FFFFFFFULL
+
 struct nfs4_res_layoutget {
 	bool                return_on_close;
 	struct nfs4_stateid stateid;
@@ -1479,7 +1495,7 @@ struct nfs4_res_layoutget {
 	uint32_t            iomode;
 	uint64_t            offset;
 	uint64_t            length;
-	uint32_t            stripe_unit;
+	uint64_t            stripe_unit;
 	/*
 	 * Outer DS array — used by both files-layout and the legacy
 	 * flex-files form.  Heap-allocated by
@@ -1820,6 +1836,9 @@ struct compound_data {
 	 * region grants, proxy I/O routing and final-unlink release go
 	 * through it.  NULL = no engine; marked inodes then fail closed. */
 	struct dyn_stripe_ctx    *dyn;
+	/* Object lengths of HPC-Shared files (object_length.h): the size
+	 * growth and SETATTR(size) hooks go through it.  NULL = off. */
+	struct object_length_ctx *olen;
 	struct deleg_table       *dt;         /* NULL = no delegations */
 	struct dir_deleg_table   *ddt;        /* NULL = no dir delegations */
 	/*
@@ -1846,7 +1865,7 @@ struct layout_recall     *lr;
 	bool                      current_fh_set;
 	bool                      saved_fh_set;
 	uint32_t                  mds_id;       /* This MDS node numeric ID */
-	uint32_t                  cfg_stripe_unit; /* Config stripe_unit_bytes (0 = default 64KiB) */
+	uint64_t                  cfg_stripe_unit; /* Config stripe_unit_bytes (0 = default 64KiB) */
 	uint8_t                   cfg_ds_getdev_transport; /* ds_transport 0=tcp,1=rdma,2=both */
 	uint16_t                  cfg_ds_rdma_port;        /* RDMA port advertised (0->20049) */
 	bool                      cfg_auto_widen_lease_on_4k;
@@ -1956,7 +1975,7 @@ struct layout_recall     *lr;
 	bool                      stripe_cached;
 	uint64_t                  stripe_cached_fileid;
 	uint32_t                  stripe_cached_ds_id;
-	uint32_t                  stripe_cached_stripe_unit;
+	uint64_t                  stripe_cached_stripe_unit;
 	uint32_t                  stripe_cached_nfs_fh_len;
 	uint8_t                   stripe_cached_nfs_fh[MDS_NFS_FH_MAX];
 
@@ -2093,6 +2112,17 @@ _Static_assert(offsetof(struct compound_data, saved_path) +
  */
 void compound_init(struct compound_data *cd);
 void compound_layout_set_grant_max_length(uint64_t bytes);
+
+/**
+ * Set the largest stripe unit this head hands out in a layout of more
+ * than one stripe (stripe_unit_max_bytes).  A value that is not a
+ * power of two in [MDS_STRIPE_UNIT_MAX_DEFAULT, MDS_STRIPE_UNIT_MAX_LIMIT]
+ * is ignored, so the ceiling can never widen by accident.  Thread-safe.
+ */
+void compound_layout_set_stripe_unit_max(uint64_t bytes);
+
+/** The ceiling in force (see compound_layout_set_stripe_unit_max). */
+uint64_t compound_layout_stripe_unit_max(void);
 
 /**
  * RFC 8881 §1.7 / §14.4 — UTF-8 well-formedness check.

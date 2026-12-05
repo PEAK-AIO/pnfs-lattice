@@ -220,7 +220,7 @@ enum mds_status hpc_shared_create_wide_layout(
     uint64_t                gid,
     uint32_t                stripe_count,
     uint32_t                mirror_count,
-    uint32_t                stripe_unit,
+    uint64_t                stripe_unit,
     uint8_t                 required_transport,
     uint8_t                 preferred_transport,
     uint32_t                preferred_caps,
@@ -298,6 +298,6 @@ enum mds_status hpc_hint_decode_xdr_body(const void *buf, uint32_t buf_len,
 bool hpc_hint_select_geometry(const struct pnfs_hpc_hint *hint,
                               uint32_t online_ds_count,
                               uint32_t *stripe_count,
-                              uint32_t *stripe_unit);
+                              uint64_t *stripe_unit);
 
 #endif /* HPC_SHARED_H */

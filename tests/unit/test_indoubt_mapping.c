@@ -294,7 +294,7 @@ AUTH_FWD(ns_create,
 	(R, txn, parent, name, type, mode, uid, gid, inode_flags, pa, out))
 AUTH_FWD(ns_create_wide,
 	(C, uint64_t parent, const char *name, const struct mds_inode *child,
-	 uint32_t sc, uint32_t su, uint32_t mc,
+	 uint32_t sc, uint64_t su, uint32_t mc,
 	 const struct mds_ds_map_entry *entries, bool *safe_to_discard),
 	(R, parent, name, child, sc, su, mc, entries, safe_to_discard))
 AUTH_FWD(ns_remove, (C, T, uint64_t parent, const char *name),
@@ -391,11 +391,11 @@ AUTH_FWD(xattr_insert_if_absent,
 	 const struct mds_xattr_guard *guard),
 	(R, txn, fileid, name, val, vallen, guard))
 AUTH_FWD(stripe_map_get,
-	(C, uint64_t fileid, uint32_t *sc, uint32_t *su, uint32_t *mc,
+	(C, uint64_t fileid, uint32_t *sc, uint64_t *su, uint32_t *mc,
 	 struct mds_ds_map_entry **entries),
 	(R, fileid, sc, su, mc, entries))
 AUTH_FWD(stripe_map_put,
-	(C, T, uint64_t fileid, uint32_t sc, uint32_t su, uint32_t mc,
+	(C, T, uint64_t fileid, uint32_t sc, uint64_t su, uint32_t mc,
 	 const struct mds_ds_map_entry *entries),
 	(R, txn, fileid, sc, su, mc, entries))
 AUTH_FWD(stripe_map_del, (C, T, uint64_t fileid), (R, txn, fileid))
@@ -613,7 +613,7 @@ static enum mds_status fake_ns_create_with_layout_indoubt(
 	uint64_t layout_length, const struct nfs4_stateid *layout_stateid,
 	uint32_t layout_mds_id, bool *layout_ok,
 	struct mds_ds_map_entry *layout_entry_out,
-	uint32_t *layout_pop_stripe_unit_out)
+	uint64_t *layout_pop_stripe_unit_out)
 {
 	(void)cat; (void)parent; (void)name; (void)mode; (void)uid; (void)gid;
 	(void)inode_flags;
@@ -628,7 +628,7 @@ static enum mds_status fake_ns_create_with_layout_indoubt(
 
 static enum mds_status fake_ns_create_wide_indoubt(
 	struct mds_catalogue *cat, uint64_t parent, const char *name,
-	const struct mds_inode *child, uint32_t sc, uint32_t su, uint32_t mc,
+	const struct mds_inode *child, uint32_t sc, uint64_t su, uint32_t mc,
 	const struct mds_ds_map_entry *entries, bool *safe_to_discard)
 {
 	(void)cat; (void)parent; (void)name; (void)child; (void)sc; (void)su;
@@ -688,7 +688,7 @@ static enum mds_status fake_ns_link_indoubt(struct mds_catalogue *cat,
 }
 
 static enum mds_status fake_layoutget_fused_indoubt(
-	struct mds_catalogue *cat, uint64_t fileid, uint32_t *sc, uint32_t *su,
+	struct mds_catalogue *cat, uint64_t fileid, uint32_t *sc, uint64_t *su,
 	uint32_t *mc, struct mds_ds_map_entry **entries,
 	const struct nfs4_stateid *stateid, uint64_t clientid, uint32_t iomode,
 	uint64_t offset, uint64_t length, uint32_t mds_id)
